@@ -24,8 +24,8 @@ import torch
 import torch.nn as nn
 from torch_geometric.nn import GCNConv
 
-from DLinearBaseline.dlinear import DLinear
-from PatchTSTBaseline.patchtst import PatchTST
+from Baselines.DLinear.dlinear import DLinear
+from Baselines.PatchTST.patchtst import PatchTST
 from gcn_models import EdgeWeightedGATConv
 
 ENCODERS = ('gcn', 'gat', 'graph2vec')

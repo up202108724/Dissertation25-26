@@ -1,0 +1,32 @@
+\begin{table}[ht]
+\centering\small
+\caption{Product-level pairwise comparisons (POCID, LSTM family, $N=60$ products). $\Delta$: mean improvement of the first model (positive = better), 95\% BCa CI over products; $r_{rb}$: matched-pairs rank-biserial correlation; W/L: products won/lost; $p_{W}$: Wilcoxon signed-rank, Holm-adjusted; $p_{HB}$: hierarchical bootstrap, Holm-adjusted.}
+\label{tab:pairwise_pocid_lstm}
+\begin{tabular}{lrcrcrr}
+\toprule
+Comparison & $\Delta$ & 95\% CI & $r_{rb}$ & W/L & $p_{W}$ & $p_{HB}$ \\
+\midrule
+DLinear vs GAT-LSTM & -0.004 & [-0.011, 0.005] & -0.16 & 23/37 & 0.828 & 0.786 \\
+DLinear vs GCN-LSTM & -0.010 & [-0.019, -0.001] & -0.34 & 20/40 & 0.110 & 0.133 \\
+DLinear vs Graph2Vec-LSTM & -0.021 & [-0.029, -0.014] & -0.70 & 11/47 & \textbf{$<$0.001} & \textbf{0.004} \\
+DLinear vs LSTM & -0.030 & [-0.039, -0.021] & -0.76 & 12/48 & \textbf{$<$0.001} & \textbf{0.004} \\
+DLinear vs PatchTST & -0.008 & [-0.016, -0.002] & -0.32 & 22/38 & 0.120 & 0.133 \\
+DLinear vs Seasonal-Naive & 0.026 & [0.009, 0.044] & 0.41 & 39/21 & \textbf{0.040} & \textbf{0.019} \\
+GAT-LSTM vs GCN-LSTM & -0.006 & [-0.012, 0.000] & -0.41 & 22/38 & \textbf{0.040} & 0.187 \\
+GAT-LSTM vs Graph2Vec-LSTM & -0.018 & [-0.025, -0.011] & -0.69 & 13/47 & \textbf{$<$0.001} & \textbf{0.004} \\
+GAT-LSTM vs LSTM & -0.027 & [-0.035, -0.020] & -0.83 & 10/50 & \textbf{$<$0.001} & \textbf{0.004} \\
+GAT-LSTM vs PatchTST & -0.005 & [-0.013, 0.002] & -0.06 & 32/28 & 0.932 & 0.549 \\
+GAT-LSTM vs Seasonal-Naive & 0.030 & [0.010, 0.049] & 0.44 & 41/19 & \textbf{0.026} & \textbf{0.019} \\
+GCN-LSTM vs Graph2Vec-LSTM & -0.011 & [-0.018, -0.006] & -0.47 & 22/38 & \textbf{0.019} & \textbf{0.005} \\
+GCN-LSTM vs LSTM & -0.020 & [-0.029, -0.014] & -0.71 & 17/43 & \textbf{$<$0.001} & \textbf{0.004} \\
+GCN-LSTM vs PatchTST & 0.001 & [-0.008, 0.009] & 0.11 & 35/25 & 0.932 & 0.786 \\
+GCN-LSTM vs Seasonal-Naive & 0.036 & [0.016, 0.055] & 0.51 & 43/17 & \textbf{0.006} & \textbf{0.005} \\
+Graph2Vec-LSTM vs LSTM & -0.009 & [-0.014, -0.004] & -0.42 & 25/35 & \textbf{0.038} & \textbf{0.005} \\
+Graph2Vec-LSTM vs PatchTST & 0.013 & [0.006, 0.019] & 0.53 & 43/15 & \textbf{0.005} & \textbf{0.004} \\
+Graph2Vec-LSTM vs Seasonal-Naive & 0.048 & [0.031, 0.065] & 0.66 & 45/15 & \textbf{$<$0.001} & \textbf{0.004} \\
+LSTM vs PatchTST & 0.022 & [0.014, 0.029] & 0.69 & 44/16 & \textbf{$<$0.001} & \textbf{0.004} \\
+LSTM vs Seasonal-Naive & 0.057 & [0.039, 0.074] & 0.73 & 47/13 & \textbf{$<$0.001} & \textbf{0.004} \\
+PatchTST vs Seasonal-Naive & 0.035 & [0.017, 0.054] & 0.47 & 42/17 & \textbf{0.019} & \textbf{0.005} \\
+\bottomrule
+\end{tabular}
+\end{table}

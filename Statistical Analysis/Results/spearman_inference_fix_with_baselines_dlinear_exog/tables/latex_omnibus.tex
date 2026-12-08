@@ -1,0 +1,15 @@
+\begin{table}[ht]
+\centering\small
+\caption{Friedman tests on product-level blocks ($N=60$, seeds averaged) and, for comparison, on the 600 product$\times$seed runs treated as independent blocks. $W$: Kendall's coefficient of concordance (product level). $\rho$: intra-product correlation of the runs' ranks; $N_{\mathrm{eff}}$: effective number of independent blocks among the 600 runs.}
+\label{tab:omnibus}
+\begin{tabular}{llrrrrrrr}
+\toprule
+Metric & Family & $\chi^2_{60}$ & $p_{60}$ & $W$ & $\chi^2_{600}$ & $p_{600}$ & $\rho$ & $N_{\mathrm{eff}}$ \\
+\midrule
+MAE & LSTM & 129.14 & 1.95e-25 & 0.359 & 838.93 & 5.96e-178 & 0.43 & 122 \\
+MAE & MLP & 148.41 & 1.67e-29 & 0.412 & 1080.13 & 4.15e-230 & 0.48 & 113 \\
+POCID & LSTM & 78.08 & 8.92e-15 & 0.217 & 490.29 & 1.04e-102 & 0.36 & 141 \\
+POCID & MLP & 27.07 & 1.41e-04 & 0.075 & 209.53 & 1.77e-42 & 0.42 & 124 \\
+\bottomrule
+\end{tabular}
+\end{table}

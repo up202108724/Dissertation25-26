@@ -9,10 +9,11 @@ import pandas as pd
 import numpy as np
 import torch
 from sklearn.preprocessing import MinMaxScaler
-from sklearn.metrics import mean_squared_error, mean_absolute_error
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.abspath(os.path.join(SCRIPT_DIR, '..', '..')))  # repo root
+sys.path.insert(0, os.path.abspath(os.path.join(SCRIPT_DIR, '..')))        # Baselines/
+import experiment_config as cfg
 
 from model_utils.plots import plot_results
 from Baselines.MLP.utils import generate_exogenous_features, ExogenousScaler
@@ -21,17 +22,16 @@ from Baselines.MLP.inference import recursive_inference_dynamic_exog
 # -----------------------------------------------------------------------------
 # Configuration
 # -----------------------------------------------------------------------------
-# ── Constants (same defaults as LSTM_GCN/main.py) ──────────────────────────
-DATA_PATH = os.path.normpath(os.path.join(SCRIPT_DIR, '../../dataset/data_andre_classified.feather'))
-TOP_DATA_PATH = os.path.normpath(os.path.join(SCRIPT_DIR, '../../dataset/top_12500.feather'))
-DATE_COL = 'date'
-TARGET_COL = 'value'
+# ── Data, splits, products, seeds: shared with the GNN runner (experiment_config.py)
+DATA_PATH = cfg.DATA_PATH
+TOP_DATA_PATH = cfg.TOP_DATA_PATH
+DATE_COL = cfg.DATE_COL
+TARGET_COL = cfg.TARGET_COL
 
-
-val_size = 61
-forecast_horizon = 153
-train_size = 761 - val_size - forecast_horizon
-lookback_window = 30
+val_size = cfg.VAL_SIZE
+forecast_horizon = cfg.FORECAST_HORIZON
+train_size = cfg.TRAIN_SIZE
+lookback_window = cfg.LOOKBACK_WINDOW
 EXOG_COLS = [
     # Cyclical Calendar Features 
     "dow_sin", "dow_cos", "doy_sin", "doy_cos",
@@ -55,16 +55,16 @@ hidden_sizes = (128, 64)
 dropout = 0.2
 EPOCHS = 1000
 LEARNING_RATE = 0.001
-seeds = [42,1000,26008]
-#seeds = [42, 1000, 26008, 907969, 1268319, 2185791, 56918379, 1369308036]  # Add more seeds as needed
+seeds = cfg.SEEDS
 
 loss_type = 'MSELoss'
 
 RESULTS_CSV_NAME = 'mlp_strategies_results.csv'
+MODEL_NAME = 'mlp_baseline'
 
-# Leave as None to run all (item_id, store_id) pairs found in TOP_DATA_PATH.
+# None -> the GNN runner's product list (all pairs in TOP_DATA_PATH, sorted).
 # Override with a list of (item_id, store_id) tuples to run only a subset.
-PRODUCTS_TO_TEST = None
+PRODUCTS_TO_TEST = cfg.PRODUCTS_TO_TEST
 
 # ── Parallelism config ──────────────────────────────────────────────────
 # PARALLEL_MODE: "product" → one subprocess per product-shard (recommended)
@@ -77,18 +77,23 @@ PARALLEL = True
 PARALLEL_MODE = "product"   # "seed" or "product"
 MAX_CONCURRENT = 6
 N_PRODUCT_WORKERS = 6       # product mode: products / N_PRODUCT_WORKERS each
-PRODUCTS_END = None         # exclude products[PRODUCTS_END:] from the parallel run
+PRODUCTS_END = cfg.PRODUCTS_END   # 60, as in the GNN runner
 NO_MERGE = False
 
 
 # ─────────────────────────────────────────────────────────────────────────
 # Parallel launchers (one subprocess per product-shard or per seed)
 # ─────────────────────────────────────────────────────────────────────────
-def _merge_worker_csvs():
-    """Merge per-worker ``mlp_strategies_results_w*.csv`` files into the canonical CSV."""
-    partial_files = sorted(_glob_mod.glob(
-        os.path.join(SCRIPT_DIR, RESULTS_CSV_NAME.replace('.csv', '_w*.csv'))
-    ))
+def _merge_worker_csvs(suffix=''):
+    """
+    Merge per-worker ``mlp_strategies_results_w*{suffix}.csv`` files into the
+    canonical CSV.  ``suffix='_extra'`` merges the timing sidecars instead.
+    """
+    partial_files = sorted(
+        f for f in _glob_mod.glob(
+            os.path.join(SCRIPT_DIR, RESULTS_CSV_NAME.replace('.csv', f'_w*{suffix}.csv')))
+        if suffix or not f.endswith('_extra.csv')
+    )
     if not partial_files:
         return
     seen = set()
@@ -101,8 +106,8 @@ def _merge_worker_csvs():
                 header = reader.fieldnames or header
                 for row in reader:
                     key = (
-                        row.get("item_id", ""), row.get("store_id", ""),
-                        row.get("seed", ""),
+                        row.get("product_id", ""), row.get("store_id", ""),
+                        row.get("seed", ""), row.get("model_variant", ""),
                     )
                     if key not in seen:
                         seen.add(key)
@@ -111,7 +116,7 @@ def _merge_worker_csvs():
             print(f"  Warning: could not read {p}: {e}")
     if header is None:
         return
-    out_path = os.path.join(SCRIPT_DIR, RESULTS_CSV_NAME)
+    out_path = os.path.join(SCRIPT_DIR, RESULTS_CSV_NAME.replace('.csv', f'{suffix}.csv'))
     with open(out_path, "w", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=header, extrasaction="ignore")
         writer.writeheader()
@@ -179,6 +184,7 @@ def _spawn_workers(jobs, max_concurrent, no_merge=False):
     if not no_merge:
         print(f"\nMerging partial CSVs -> {RESULTS_CSV_NAME}")
         _merge_worker_csvs()
+        _merge_worker_csvs('_extra')
 
 
 def _run_parallel_products(num_workers, max_concurrent, no_merge=False):
@@ -233,37 +239,13 @@ def main():
                     else list(seeds))
 
     print(f"Loading data from {DATA_PATH}...")
-    df = pd.read_feather(DATA_PATH)
-    
-    if DATE_COL in df.index.names:
-        df = df.reset_index(drop=True) if DATE_COL in df.columns else df.reset_index()
-    if df.index.name == DATE_COL:
-         df = df.reset_index(drop=True)
-         
-    df[DATE_COL] = pd.to_datetime(df[DATE_COL])
-    df = df.sort_values([DATE_COL, "item_id", "store_id"]).reset_index(drop=True)
+    df = cfg.load_data()
     df = generate_exogenous_features(df, date_col=DATE_COL, exog_cols=EXOG_COLS)
     
-    # Build the list of (item_id, store_id) pairs to run.  Default: every pair
-    # in TOP_DATA_PATH (top_12500.feather).  Override via PRODUCTS_TO_TEST.
-    if PRODUCTS_TO_TEST is None:
-        print(f"Loading top products from {TOP_DATA_PATH}...")
-        top_df = pd.read_feather(TOP_DATA_PATH)
-        products = (
-            top_df[["item_id", "store_id"]]
-            .drop_duplicates()
-            .sort_values(["item_id", "store_id"])
-            .apply(lambda r: (int(r["item_id"]), int(r["store_id"])), axis=1)
-            .tolist()
-        )
-        print(f"Running all {len(products)} (item_id, store_id) pairs from dataset.")
-    else:
-        products = list(PRODUCTS_TO_TEST)
-
-    # Apply PRODUCTS_END so the last product(s) can be excluded from the
-    # parallel run and handled sequentially later.
-    if PRODUCTS_END is not None:
-        products = products[:PRODUCTS_END]
+    # Same (item_id, store_id) list as the GNN runner: TOP_DATA_PATH pairs, sorted,
+    # cut to PRODUCTS_END.  Override via PRODUCTS_TO_TEST.
+    products = cfg.get_products(PRODUCTS_TO_TEST, PRODUCTS_END)
+    print(f"Running {len(products)} (item_id, store_id) pairs.")
 
     # ── Product sharding (parallelism across workers) ────────────────────
     # Each worker processes a disjoint slice so multiple processes run
@@ -289,17 +271,8 @@ def main():
     for seed in seeds_to_run:
         for item_id, store_id in products:
             print(f"\n--- Seed: {seed}, Item: {item_id}, Store: {store_id} ---")
-            df_product = df[(df['item_id'] == item_id) & (df['store_id'] == store_id)].copy()
-            df_product[DATE_COL] = pd.to_datetime(df_product[DATE_COL])
-            df_product = df_product.sort_values(DATE_COL).reset_index(drop=True)
-
-            test_start_idx = len(df_product) - forecast_horizon
-            val_start_idx = test_start_idx - val_size
-            train_start_idx = val_start_idx - train_size
-
-            train_slice = slice(train_start_idx, val_start_idx)
-            val_slice = slice(val_start_idx, test_start_idx)
-            test_slice = slice(test_start_idx, None)
+            df_product = cfg.product_frame(df, item_id, store_id)
+            train_slice, val_slice, test_slice, _ = cfg.split_slices(len(df_product))
 
             train = df_product[TARGET_COL][train_slice].values
             val = df_product[TARGET_COL][val_slice].values
@@ -320,7 +293,7 @@ def main():
             )
             os.makedirs(os.path.dirname(model_path), exist_ok=True)
 
-            cfg = TrainConfig(
+            train_cfg = TrainConfig(
                 lookback=lookback_window,
                 horizon=1,
                 batch_size=batch_size,
@@ -336,7 +309,7 @@ def main():
             # Returns the model with the best-validation weights already loaded.
             start_train = time.time()
             model, _, t_losses, v_losses, best_epoch = train_mlp_forecaster(
-                df=df_product, cfg=cfg, seed=seed, loss_type='mse',
+                df=df_product, cfg=train_cfg, seed=seed, loss_type='mse',
                 product_id=f"{item_id}_{store_id}", scaler=scaler, target_channel=0,
                 target_col=TARGET_COL, exog_cols=EXOG_COLS, test_size=forecast_horizon,
                 exog_scaler=exog_scaler, best_model_path=model_path,
@@ -360,38 +333,16 @@ def main():
             forecast = np.asarray(forecast, dtype=float)
             infer_time = time.time() - start_infer
 
-            # Metrics
-            rmse = np.sqrt(mean_squared_error(test, forecast))
-            mae = mean_absolute_error(test, forecast)
-            bias = np.mean(forecast - test)
+            rmse, mae, bias, score, pocid = cfg.compute_metrics(test, forecast)
+            print(f"RMSE {rmse:.4f} | MAE {mae:.4f} | bias {bias:.4f} | POCID {pocid:.3f}")
 
-            # POCID
-            diff_original = test[1:] - test[:-1]
-            diff_pred = forecast[1:] - forecast[:-1]
-            is_positive = (diff_original * diff_pred) > 0
-            pocid = is_positive.sum() / len(is_positive) if len(is_positive) > 0 else 0.0
-
-            # Score
-            score = 0.5 * rmse + 0.25 * mae + 0.25 * abs(bias)
-
-            row = {
-                'seed': seed,
-                'item_id': item_id,
-                'store_id': store_id,
-                'rmse': rmse,
-                'mae': mae,
-                'train_time': train_time,
-                'inference_time': infer_time,
-                'best_epoch': best_epoch
-            }
+            row = cfg.gnn_row(item_id, store_id, seed, MODEL_NAME,
+                              rmse, mae, bias, score, pocid,
+                              train_time=train_time, inference_time=infer_time,
+                              best_epoch=best_epoch)
             results.append(row)
             # Append incrementally so a crashed worker keeps finished rows.
-            pd.DataFrame([row]).to_csv(
-                RESULTS_CSV,
-                mode='a',
-                header=not os.path.exists(RESULTS_CSV),
-                index=False,
-            )
+            cfg.save_results([row], RESULTS_CSV, append=True)
 
             # --- Plot forecast ---
             plot_dir = os.path.join(SCRIPT_DIR, f'grid_search_plots/seed_{seed}/{loss_type}')

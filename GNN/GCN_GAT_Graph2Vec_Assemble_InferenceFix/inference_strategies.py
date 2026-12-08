@@ -17,6 +17,7 @@ LSTM lookback window.  At each forecasting step we:
 
 from __future__ import annotations
 
+import inspect
 from collections import deque
 from typing import Dict, List, Optional, Sequence
 
@@ -188,8 +189,21 @@ def _scale_lag_value(raw_value: float, exog_scaler, col_idx: int) -> float:
     return float(exog_scaler.transform(row)[0, col_idx])
 
 
+def _collect_scaled_steps(iter_fn, *args, **kwargs):
+    """Run a step generator to completion and inverse-scale its outputs.
+
+    The ``iter_*`` generators yield one SCALED prediction per forecast step so a
+    caller can interleave several products step by step (joint rollout, see
+    ``joint_rollout.py``).  This helper reproduces the original one-product
+    return value: ``scaler.inverse_transform(preds).flatten()``.
+    """
+    scaler = inspect.signature(iter_fn).bind(*args, **kwargs).arguments['scaler']
+    preds_scaled = np.array(list(iter_fn(*args, **kwargs)), dtype=np.float32).reshape(-1, 1)
+    return scaler.inverse_transform(preds_scaled).flatten()
+
+
 @torch.no_grad()
-def _recursive_forecast_gcn_lstm_perstep(model, ts_seed, initial_graphs,
+def iter_gcn_lstm_perstep(model, ts_seed, initial_graphs,
                                     future_graphs, exog_test_scaled,
                                     scaler, horizon, device,
                                     target_history_unscaled=None,
@@ -392,12 +406,19 @@ def _recursive_forecast_gcn_lstm_perstep(model, ts_seed, initial_graphs,
                 new_graph.x[0] = torch.from_numpy(new_feats[0])
 
         graphs.append(new_graph)
+        # Hand control back after each step: the next step's graph is built
+        # from df_wide, which a joint rollout updates between steps.
+        yield y_hat
 
-    preds_scaled = np.array(preds_scaled, dtype=np.float32).reshape(-1, 1)
-    return scaler.inverse_transform(preds_scaled).flatten()
+
+def _recursive_forecast_gcn_lstm_perstep(*args, **kwargs):
+    """Single-product rollout: ``iter_gcn_lstm_perstep`` run to completion.
+    Returns np.ndarray (horizon,) of inverse-scaled predictions."""
+    return _collect_scaled_steps(iter_gcn_lstm_perstep, *args, **kwargs)
 
 
-def _recursive_forecast_gcn_mlp_perstep(model, ts_seed, initial_graphs,
+@torch.no_grad()
+def iter_gcn_mlp_perstep(model, ts_seed, initial_graphs,
                                     future_graphs, exog_test_scaled,
                                     scaler, horizon, device,
                                     target_history_unscaled=None,
@@ -645,6 +666,10 @@ def _recursive_forecast_gcn_mlp_perstep(model, ts_seed, initial_graphs,
                 _std_buffer.append(_z_val)
 
         graphs.append(next_graph)
+        yield y_hat
 
-    preds_scaled = np.array(preds_scaled, dtype=np.float32).reshape(-1, 1)
-    return scaler.inverse_transform(preds_scaled).flatten()
+
+def _recursive_forecast_gcn_mlp_perstep(*args, **kwargs):
+    """Single-product rollout: ``iter_gcn_mlp_perstep`` run to completion.
+    Returns np.ndarray (horizon,) of inverse-scaled predictions."""
+    return _collect_scaled_steps(iter_gcn_mlp_perstep, *args, **kwargs)

@@ -1,0 +1,32 @@
+\begin{table}[ht]
+\centering\small
+\caption{Product-level pairwise comparisons (POCID, MLP family, $N=60$ products). $\Delta$: mean improvement of the first model (positive = better), 95\% BCa CI over products; $r_{rb}$: matched-pairs rank-biserial correlation; W/L: products won/lost; $p_{W}$: Wilcoxon signed-rank, Holm-adjusted; $p_{HB}$: hierarchical bootstrap, Holm-adjusted.}
+\label{tab:pairwise_pocid_mlp}
+\begin{tabular}{lrcrcrr}
+\toprule
+Comparison & $\Delta$ & 95\% CI & $r_{rb}$ & W/L & $p_{W}$ & $p_{HB}$ \\
+\midrule
+DLinear vs GAT-MLP & 0.004 & [-0.005, 0.016] & 0.06 & 24/36 & 1.000 & 1.000 \\
+DLinear vs GCN-MLP & 0.004 & [-0.006, 0.014] & 0.05 & 30/30 & 1.000 & 1.000 \\
+DLinear vs Graph2Vec-MLP & -0.003 & [-0.014, 0.010] & -0.18 & 24/36 & 1.000 & 1.000 \\
+DLinear vs MLP & -0.012 & [-0.022, -0.001] & -0.32 & 26/34 & 0.388 & 0.394 \\
+DLinear vs PatchTST & -0.008 & [-0.016, -0.002] & -0.32 & 22/38 & 0.388 & 0.289 \\
+DLinear vs Seasonal-Naive & 0.026 & [0.009, 0.044] & 0.41 & 39/21 & 0.106 & \textbf{0.046} \\
+GAT-MLP vs GCN-MLP & -0.001 & [-0.006, 0.005] & -0.17 & 24/36 & 1.000 & 1.000 \\
+GAT-MLP vs Graph2Vec-MLP & -0.007 & [-0.013, -0.000] & -0.32 & 25/34 & 0.388 & 0.400 \\
+GAT-MLP vs MLP & -0.016 & [-0.027, -0.005] & -0.45 & 23/37 & \textbf{0.048} & \textbf{0.047} \\
+GAT-MLP vs PatchTST & -0.013 & [-0.025, -0.004] & -0.24 & 27/33 & 0.805 & 0.112 \\
+GAT-MLP vs Seasonal-Naive & 0.022 & [-0.001, 0.043] & 0.33 & 38/22 & 0.377 & 0.400 \\
+GCN-MLP vs Graph2Vec-MLP & -0.006 & [-0.013, -0.000] & -0.24 & 24/36 & 0.805 & 0.414 \\
+GCN-MLP vs MLP & -0.015 & [-0.026, -0.004] & -0.47 & 20/40 & \textbf{0.033} & 0.112 \\
+GCN-MLP vs PatchTST & -0.012 & [-0.023, -0.003] & -0.27 & 25/35 & 0.668 & 0.168 \\
+GCN-MLP vs Seasonal-Naive & 0.023 & [0.003, 0.043] & 0.34 & 40/20 & 0.306 & 0.355 \\
+Graph2Vec-MLP vs MLP & -0.009 & [-0.020, 0.002] & -0.28 & 21/39 & 0.590 & 0.802 \\
+Graph2Vec-MLP vs PatchTST & -0.006 & [-0.018, 0.004] & -0.03 & 30/30 & 1.000 & 1.000 \\
+Graph2Vec-MLP vs Seasonal-Naive & 0.029 & [0.007, 0.051] & 0.38 & 41/19 & 0.163 & 0.168 \\
+MLP vs PatchTST & 0.003 & [-0.006, 0.012] & 0.17 & 36/24 & 1.000 & 1.000 \\
+MLP vs Seasonal-Naive & 0.038 & [0.017, 0.058] & 0.48 & 43/17 & \textbf{0.024} & \textbf{0.012} \\
+PatchTST vs Seasonal-Naive & 0.035 & [0.017, 0.054] & 0.47 & 42/17 & \textbf{0.033} & \textbf{0.008} \\
+\bottomrule
+\end{tabular}
+\end{table}

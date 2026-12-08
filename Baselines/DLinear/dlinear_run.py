@@ -8,14 +8,17 @@ Protocol
   days to all ``forecast_horizon`` days.  No recursion, no fed-back predictions.
 * Univariate (``features='S'``): the target series only, no exogenous features.
 * ``StandardScaler`` fitted on the train split only.
-* Windows ``(seq_len -> pred_len)`` sliding by one day.  As in the original data
-  loaders, the input of a validation window may reach back into the train split
-  (``border1 = train_end - seq_len``); its targets are always validation days.
+* Windows ``(seq_len -> pred_len)`` sliding by one day.  The 153-day horizon is
+  longer than the 61-day validation split, so validation windows end inside
+  train+val and their loss counts only the validation days they reach
+  (``experiment_config.DirectWindowDataset(eval_from=train_size)``).
 * Adam + MSE, ``lradj='type1'`` (lr halves every epoch), early stopping on the
   validation loss with ``patience``; the best-validation checkpoint is restored.
-* Test: the last ``SEQ_LEN`` days before the test period -> one 152-day forecast.
+* Test: the last ``SEQ_LEN`` days before the test period -> one 153-day forecast.
 
 Deviation: training windows are not shuffled (time-series ordering is kept).
+
+Data, splits, products, seeds and CSV columns come from ``Baselines/experiment_config.py``.
 
 Run from anywhere:  python Baselines/DLinear/dlinear_run.py
 """
@@ -29,16 +32,21 @@ import numpy as np
 import pandas as pd
 import torch
 import torch.nn as nn
-from sklearn.metrics import mean_absolute_error, mean_squared_error
+
 from sklearn.preprocessing import StandardScaler
-from torch.utils.data import DataLoader, Dataset
+from torch.utils.data import DataLoader
 
 script_dir = os.path.dirname(os.path.abspath(__file__))
-REPO_DIR = os.path.abspath(os.path.join(script_dir, '..', '..'))
-if script_dir not in sys.path:
-    sys.path.insert(0, script_dir)
+BASELINES_DIR = os.path.abspath(os.path.join(script_dir, '..'))
+for _p in (script_dir, BASELINES_DIR):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 from dlinear import DLinear  # noqa: E402
+import experiment_config as cfg  # noqa: E402
+from experiment_config import DirectWindowDataset, masked_mse  # noqa: E402
+
+REPO_DIR = cfg.REPO_DIR
 
 
 def _load_plot_results():
@@ -57,14 +65,14 @@ def _load_plot_results():
 # -----------------------------------------------------------------------------
 # Configuration
 # -----------------------------------------------------------------------------
-DATA_PATH = os.path.join(REPO_DIR, 'dataset', 'data_andre.feather')
-DATE_COL = 'date'
-TARGET_COL = 'value'
+DATA_PATH = cfg.DATA_PATH
+DATE_COL = cfg.DATE_COL
+TARGET_COL = cfg.TARGET_COL
 
-# Same splits / products / seeds as the other baselines, so results are comparable.
-train_size = 455
-val_size = 154
-forecast_horizon = 152   # pred_len
+# Splits / products / seeds shared with the GNN runner (experiment_config.py).
+train_size = cfg.TRAIN_SIZE
+val_size = cfg.VAL_SIZE
+forecast_horizon = cfg.FORECAST_HORIZON   # pred_len
 SEQ_LEN = 30             # seq_len (lookback), same as the other baselines
 KERNEL_SIZE = 7          # moving-average window for the trend (odd; original 25 would flatten a 30-day trend)
 
@@ -73,13 +81,12 @@ batch_size = 32
 EPOCHS = 10              # train_epochs
 PATIENCE = 3
 LEARNING_RATE = 0.005
-LRADJ = 'type1'          # lr = LEARNING_RATE * 0.5 ** epoch
+LRADJ = 'type1'          # epoch e (1-based) trains at LEARNING_RATE * 0.5 ** (e - 1)
 
-SEEDS = [42, 1000, 26008, 555555,213626, 907969, 5219788, 13451285, 23616558, 618626816]
-target_products = [26008, 907969, 907967, 213626]
+SEEDS = cfg.SEEDS
 SAVE_PLOTS = True
 
-MODEL_NAME = 'DLinear'
+MODEL_NAME = 'dlinear'
 RESULTS_CSV = os.path.join(script_dir, 'dlinear_results.csv')
 
 
@@ -90,41 +97,7 @@ def reseed(seed):
         torch.cuda.manual_seed_all(seed)
 
 
-def metrics(test, forecast):
-    rmse = np.sqrt(mean_squared_error(test, forecast))
-    mae = mean_absolute_error(test, forecast)
-    bias = np.mean(forecast - test)
-    d_true, d_pred = np.diff(test), np.diff(forecast)
-    pocid = float(((d_true * d_pred) > 0).mean()) if len(d_true) else 0.0
-    score = 0.5 * rmse + 0.25 * mae + 0.25 * abs(bias)
-    return rmse, mae, bias, score, pocid
-
-
-# -----------------------------------------------------------------------------
-# Data
-# -----------------------------------------------------------------------------
-class DirectWindowDataset(Dataset):
-    """``series[i : i+seq_len] -> series[i+seq_len : i+seq_len+pred_len]``.
-
-    ``first_target`` drops windows whose first target day lies before that
-    index, so validation windows may read train inputs but predict only
-    validation days.
-    """
-
-    def __init__(self, series, seq_len, pred_len, first_target=0):
-        self.series = np.asarray(series, dtype=np.float32)
-        self.seq_len, self.pred_len = seq_len, pred_len
-        start = max(0, first_target - seq_len)
-        self.starts = list(range(start, len(self.series) - seq_len - pred_len + 1))
-
-    def __len__(self):
-        return len(self.starts)
-
-    def __getitem__(self, idx):
-        i = self.starts[idx]
-        x = self.series[i:i + self.seq_len, None]                                  # (L, 1)
-        y = self.series[i + self.seq_len:i + self.seq_len + self.pred_len, None]   # (H, 1)
-        return torch.from_numpy(x), torch.from_numpy(y)
+metrics = cfg.compute_metrics
 
 
 # -----------------------------------------------------------------------------
@@ -134,17 +107,19 @@ def evaluate(model, loader, criterion, device):
     model.eval()
     total, n = 0.0, 0
     with torch.no_grad():
-        for x, y in loader:
-            x, y = x.to(device), y.to(device)
-            total += criterion(model(x), y).item() * len(x)
+        for x, y, mask in loader:
+            x, y, mask = x.to(device), y.to(device), mask.to(device)
+            total += masked_mse(model(x), y, mask).item() * len(x)
             n += len(x)
     return total / max(n, 1)
 
 
 def adjust_learning_rate(optimizer, epoch):
-    """LTSF-Linear ``utils.tools.adjust_learning_rate`` (epoch is 0-based here)."""
+    """LTSF-Linear ``utils.tools.adjust_learning_rate``: called after epoch ``epoch``
+    (1-based) with ``lr = LEARNING_RATE * 0.5 ** (epoch - 1)``, so epochs 1 and 2 both
+    train at the full rate and the rate halves from epoch 3 on."""
     if LRADJ == 'type1':
-        lr = LEARNING_RATE * (0.5 ** epoch)
+        lr = LEARNING_RATE * (0.5 ** (epoch - 1))
     else:
         return
     for group in optimizer.param_groups:
@@ -161,7 +136,7 @@ def train_dlinear(model, train_loader, val_loader, device, model_path):
     for epoch in range(EPOCHS):
         model.train()
         total, n = 0.0, 0
-        for x, y in train_loader:
+        for x, y, _ in train_loader:
             x, y = x.to(device), y.to(device)
             optimizer.zero_grad()
             loss = criterion(model(x), y)
@@ -195,13 +170,9 @@ def train_dlinear(model, train_loader, val_loader, device, model_path):
 # -----------------------------------------------------------------------------
 def main():
     print(f"Loading data from {DATA_PATH}...")
-    df = pd.read_feather(DATA_PATH)
-    if DATE_COL in df.index.names:
-        df = df.reset_index(drop=True) if DATE_COL in df.columns else df.reset_index()
-    df[DATE_COL] = pd.to_datetime(df[DATE_COL])
-    df = df.sort_values([DATE_COL, "item_id", "store_id"]).reset_index(drop=True)
-
-    products = df[df['item_id'].isin(target_products)][['item_id', 'store_id']].drop_duplicates().values[:5]
+    df = cfg.load_data()
+    products = cfg.get_products()
+    print(f"Running {len(products)} (item_id, store_id) pairs x {len(SEEDS)} seeds.")
     plot_results = _load_plot_results() if SAVE_PLOTS else None
 
     results = []
@@ -210,15 +181,8 @@ def main():
     for seed in SEEDS:
         for item_id, store_id in products:
             print(f"\n--- {MODEL_NAME} | Seed: {seed}, Item: {item_id}, Store: {store_id} ---")
-            df_product = df[(df['item_id'] == item_id) & (df['store_id'] == store_id)].copy()
-            df_product = df_product.sort_values(DATE_COL).reset_index(drop=True)
-
-            test_start_idx = len(df_product) - forecast_horizon
-            val_start_idx = test_start_idx - val_size
-            train_start_idx = val_start_idx - train_size
-            train_slice = slice(train_start_idx, val_start_idx)
-            val_slice = slice(val_start_idx, test_start_idx)
-            test_slice = slice(test_start_idx, None)
+            df_product = cfg.product_frame(df, item_id, store_id)
+            train_slice, val_slice, test_slice, _ = cfg.split_slices(len(df_product))
 
             series = df_product[TARGET_COL].values.astype(float)
             train, val, test = series[train_slice], series[val_slice], series[test_slice]
@@ -228,7 +192,7 @@ def main():
             train_val_scaled = scaler.transform(np.concatenate([train, val]).reshape(-1, 1)).ravel()
 
             train_ds = DirectWindowDataset(train_val_scaled[:train_size], SEQ_LEN, forecast_horizon)
-            val_ds = DirectWindowDataset(train_val_scaled, SEQ_LEN, forecast_horizon, first_target=train_size)
+            val_ds = DirectWindowDataset(train_val_scaled, SEQ_LEN, forecast_horizon, eval_from=train_size)
             if len(train_ds) == 0 or len(val_ds) == 0:
                 raise ValueError(f"no windows: train={len(train_ds)} val={len(val_ds)} "
                                  f"(seq_len={SEQ_LEN}, pred_len={forecast_horizon})")
@@ -257,13 +221,11 @@ def main():
             rmse, mae, bias, score, pocid = metrics(test, forecast)
             print(f"RMSE {rmse:.4f} | MAE {mae:.4f} | bias {bias:.4f} | POCID {pocid:.3f}")
 
-            results.append({
-                'seed': seed, 'model': MODEL_NAME, 'item_id': item_id, 'store_id': store_id,
-                'rmse': rmse, 'mae': mae, 'bias': bias, 'score': score, 'pocid': pocid,
-                'train_time': train_time, 'inference_time': infer_time, 'best_epoch': best_epoch,
-            })
+            results.append(cfg.gnn_row(
+                item_id, store_id, seed, MODEL_NAME, rmse, mae, bias, score, pocid,
+                train_time=train_time, inference_time=infer_time, best_epoch=best_epoch))
             # Save after every model so an interrupted run keeps its results.
-            pd.DataFrame(results).to_csv(RESULTS_CSV, index=False)
+            cfg.save_results(results, RESULTS_CSV)
 
             if plot_results is not None:
                 plot_dir = os.path.join(script_dir, 'plots', f'seed_{seed}')

@@ -61,34 +61,25 @@ from gcn_models import (
     SimpleGATLSTMForecaster, SimpleGATMLPForecaster,
     SimpleGraph2VecLSTMForecaster, SimpleGraph2VecMLPForecaster,
 )
-from inference_strategies import _recursive_forecast_gcn_mlp_perstep, _recursive_forecast_gcn_lstm_perstep
+# Step generators: one scaled prediction per next(), so a single product can be
+# run to completion (observed neighbours) or all products stepped together
+# (joint_recursive_rollout, NEIGHBOUR_FUTURES='predicted').
+from inference_strategies import iter_gcn_mlp_perstep, iter_gcn_lstm_perstep
 # Graph2Vec variants: frozen-embedding forecasters that ride the per-step
 # pipeline by carrying each day's embedding as a 1-node graph feature.
 from generate_graph2vecwithadaptativethreshold import load_or_generate_embeddings
 from graph2vec_assemble import (
-    recursive_forecast_graph2vec_perstep,
+    iter_graph2vec_perstep,
     embedding_to_single_node_data,
 )
+from joint_rollout import make_prediction_panel, joint_recursive_rollout
 
 from train_methods import train_gcn_lstm_model , train_gcn_mlpmodel
-# Reviewer-requested baselines (seasonal naive, DLinear, PatchTST, neighbour
-# multivariate) and the static consensus graph — see review_baselines.py.
-
-from Baselines.DLinear.dlinear_baseline import run_dlinear_baseline
-from Baselines.PatchTST.patchtst_baseline import run_patchtst_baseline
 # Graph encoder + DLinear / PatchTST hybrids (same per-step contract).
 from gcn_models_modern import GraphDLinearForecaster, GraphPatchTSTForecaster
+# Static-graph variants (static_*): training-period consensus ego-graph.
+from model_utils.review_baselines import training_window_range, build_static_consensus_graph
 
-
-from Baselines.LSTM.dataset import TimeSeriesDataset as LSTMBaselineDataset
-from Baselines.LSTM.lstm import LSTM as LSTMBaseline
-from Baselines.LSTM.lstm_train import train_model as train_lstm_baseline
-from Baselines.LSTM.lstm_inference import recursive_inference as recursive_forecast_lstm_baseline
-
-from Baselines.MLP.train import train_mlp_forecaster, TrainConfig
-from Baselines.MLP.inference import recursive_inference_dynamic_exog
-from Baselines.MLP.utils import ExogenousScaler
-from Baselines.MLP.mlp import TimeDistributedMLPForecaster
 
 # ── Metric typing ──────────────────────────────────────────────────────────
 DISTANCE_METRICS = {
@@ -180,9 +171,9 @@ MODEL_TYPE     = 'ridge'
 EPOCHS         = 1000
 PATIENCE       = 100
 # Head-specific learning rates / dropout — the LSTM and MLP heads (and their
-# matching baselines) overfit at different rates, so they are tuned separately.
-LEARNING_RATE_LSTM = 0.001   # gcn_lstm / graph2vec_lstm / lstm ablation + LSTM baseline
-LEARNING_RATE_MLP  = 0.0001   # gcn_mlp  / gat_mlp / graph2vec_mlp / mlp ablation + MLP baseline
+# overfit at different rates, so they are tuned separately.
+LEARNING_RATE_LSTM = 0.001   # gcn_lstm / graph2vec_lstm / lstm ablation
+LEARNING_RATE_MLP  = 0.0001   # gcn_mlp  / gat_mlp / graph2vec_mlp / mlp ablation
 # GAT's multi-head attention destabilises at the LSTM-head default of 1e-3 (it was
 # the worst-ranked LSTM variant), so gat_lstm trains at a gentler rate — see
 # resolve_learning_rate().  gat_mlp keeps the MLP-head rate (1e-4), which is
@@ -190,37 +181,40 @@ LEARNING_RATE_MLP  = 0.0001   # gcn_mlp  / gat_mlp / graph2vec_mlp / mlp ablatio
 LEARNING_RATE_GAT_LSTM = 0.0005   # gat_lstm only
 HIDDEN_SIZE    = 32
 NUM_LAYERS     = 1
-DROPOUT_LSTM   = 0.0          # LSTM-head variants + LSTM baseline
-DROPOUT_MLP    = 0.2          # MLP-head variants + MLP baseline
+DROPOUT_LSTM   = 0.0          # LSTM-head variants
+DROPOUT_MLP    = 0.2          # MLP-head variants
 # ReduceLROnPlateau toggle per head (applies to the gcn/gat/graph2vec variants).
 # The MLP head is trained at a fixed LR (scheduler disabled); flip to True to
-# re-enable.  The MLP baseline has no scheduler regardless.
+# re-enable.
 USE_LR_SCHEDULER_LSTM = True
 USE_LR_SCHEDULER_MLP  = False
 D_G            = 16          # per-step graph embedding dim
 SAVE_MODELS         = False
 SAVE_PLOTS          = True
-RUN_LSTM_BASELINE   = True
-RUN_MLP_BASELINE    = True
-# ── Reviewer-requested baselines (review_baselines.py) ─────────────────────
-# Each writes rows to the same per-metric CSV as the LSTM/MLP baselines, with
-# blank graph columns, so the downstream statistics treat them uniformly.
-RUN_SEASONAL_NAIVE  = True       # y[t] = y[t-7]; deterministic (same every seed)
-RUN_DLINEAR         = True       # univariate DLinear
-RUN_PATCHTST        = True       # univariate PatchTST
-LEARNING_RATE_MODERN = 0.001     # DLinear / PatchTST baselines and their graph hybrids
-DROPOUT_MODERN      = 0.2        # PatchTST + graph encoder of the DLinear/PatchTST hybrids
+LEARNING_RATE_MODERN = 0.001     # graph + DLinear / PatchTST hybrids
+DROPOUT_MODERN      = 0.2        # graph encoder + PatchTST of the DLinear/PatchTST hybrids
 USE_LR_SCHEDULER_MODERN = True
-RUN_NBR_BASELINES   = True       # nbr_lstm / nbr_mlp: graph-free heads + top-K neighbour demand
-NBR_TOP_K           = 5          # neighbours ranked on the TRAINING period with the config metric
-# Neighbours' test-period demand fed to nbr_*: 'observed' gives the same oracle
-# access as the graph models; 'seasonal_naive' is the fully deployable version
-# (variant name gets a '_snaive' suffix).
-NBR_FUTURE_MODES    = ['observed', 'seasonal_naive']
 # Static graph size: keep this many of the most persistent training-window
 # neighbours.  None = density-matched to the product's mean dynamic
-# neighbourhood size (see RB.build_static_consensus_graph).
+# neighbourhood size (see model_utils/review_baselines.build_static_consensus_graph).
 STATIC_GRAPH_TOP_K = None
+# ── Neighbour pool and neighbour futures ──────────────────────────────────
+# NEIGHBOUR_POOL     'all'      every product in DATA_PATH is a candidate neighbour
+#                    'targets'  only the evaluated products (PRODUCTS_TO_TEST[:PRODUCTS_END]),
+#                               for the training graphs AND the inference rebuild
+# NEIGHBOUR_FUTURES  'observed'  neighbours' test-period demand is read from the data
+#                                (nowcasting / panel assumption)
+#                    'predicted' joint rollout (joint_rollout.py): every pool product
+#                                is forecast by its own trained model of the same
+#                                variant and seed, and the step-s graphs are built
+#                                from the step < s forecasts.  No test-period value
+#                                of any product is read.  Needs NEIGHBOUR_POOL='targets',
+#                                every pool product in one process (PARALLEL_MODE='seed'),
+#                                and REDISTRIBUTE_STAGES = None.
+# Results go to {metric}.csv for ('all', 'observed') and to
+# {metric}_targetpool_{observed|predicted}.csv for the pool runs.
+NEIGHBOUR_POOL    = 'targets'
+NEIGHBOUR_FUTURES = 'predicted'
 USE_EMBEDDINGS = True
 SAVE_EMBEDDINGS = False
 # Node feature mode for the GCN ego-graphs (must match across dataset build,
@@ -286,22 +280,6 @@ def _base_variant(variant):
     return variant[len(STATIC_PREFIX):] if variant.startswith(STATIC_PREFIX) else variant
 
 
-def _extra_baseline_names():
-    """Model-variant names of the enabled reviewer baselines."""
-    names = []
-    if RUN_SEASONAL_NAIVE:
-        names.append('seasonal_naive')
-    if RUN_DLINEAR:
-        names.append('dlinear')
-    if RUN_PATCHTST:
-        names.append('patchtst')
-    if RUN_NBR_BASELINES:
-        for _mode in NBR_FUTURE_MODES:
-            _sfx = '' if _mode == 'observed' else '_snaive'
-            names += [f'nbr_lstm{_sfx}', f'nbr_mlp{_sfx}']
-    return names
-
-
 def resolve_learning_rate(variant):
     """Per-variant learning rate.
 
@@ -341,16 +319,7 @@ def build_forecaster(variant, ablate_z, in_channels, ts_input_size):
         )
     # LSTM and MLP heads are regularised separately (see globals).
     dropout = DROPOUT_LSTM if head == 'lstm' else DROPOUT_MLP
-    if ablate_z:
-        if head == 'lstm':
-            return AblationLSTMForecaster(
-                lstm_input_size=ts_input_size, lstm_hidden=HIDDEN_SIZE,
-                lstm_layers=NUM_LAYERS, horizon=1, dropout=dropout,
-            )
-        return AblationMLPForecaster(
-            ts_input_size=ts_input_size, hidden_sizes=MLP_HIDDEN_SIZES,
-            dropout=dropout,
-        )
+    
     if variant == 'graph2vec_lstm':
         return SimpleGraph2VecLSTMForecaster(
             in_channels=in_channels, d_g=D_G,
@@ -432,10 +401,33 @@ NO_MERGE = False
 #                 used after worker 3 alone was interrupted mid-run.
 # Resume skips units already finished, so only the ~23 pending units actually
 # run.  Set REDISTRIBUTE_STAGES = None (or []) for a normal full run.
-REDISTRIBUTE_STAGES = [
-    (6, [2, 3]),
-    (6, [3]),
-]
+# Previous value (resume of the interrupted all-pool run): [(6, [2, 3]), (6, [3])]
+REDISTRIBUTE_STAGES = None
+
+
+def _results_stem(metric):
+    """Results-CSV stem: ``{metric}`` for the original all-pool / observed setting,
+    otherwise tagged so the pool runs never mix with (or resume from) it."""
+    if NEIGHBOUR_POOL == 'all' and NEIGHBOUR_FUTURES == 'observed':
+        return metric
+    return f"{metric}_targetpool_{NEIGHBOUR_FUTURES}"
+
+
+def _check_neighbour_config():
+    if NEIGHBOUR_POOL not in ('all', 'targets'):
+        raise ValueError(f"NEIGHBOUR_POOL must be 'all' or 'targets', got {NEIGHBOUR_POOL!r}")
+    if NEIGHBOUR_FUTURES not in ('observed', 'predicted'):
+        raise ValueError(f"NEIGHBOUR_FUTURES must be 'observed' or 'predicted', got {NEIGHBOUR_FUTURES!r}")
+    if NEIGHBOUR_FUTURES == 'predicted':
+        if NEIGHBOUR_POOL != 'targets':
+            raise ValueError("NEIGHBOUR_FUTURES='predicted' needs NEIGHBOUR_POOL='targets' "
+                             "(every pool product must have its own model)")
+        if REDISTRIBUTE_STAGES:
+            raise ValueError("NEIGHBOUR_FUTURES='predicted' needs REDISTRIBUTE_STAGES = None: "
+                             "the joint rollout needs every pool product")
+        if PARALLEL and PARALLEL_MODE != 'seed':
+            raise ValueError("NEIGHBOUR_FUTURES='predicted' needs PARALLEL_MODE='seed': "
+                             "product shards cannot see each other's forecasts")
 
 
 # ──────────────────────────────────────────────────────────────────────────
@@ -627,9 +619,10 @@ def main():
     # ── Parallel launcher (coordinator only) ─────────────────────────────
     # Workers are identified by GCN_NUM_WORKERS > 1 (product mode) or by
     # GCN_SEED being set (seed mode).  The bare coordinator has neither.
+    _check_neighbour_config()
     is_worker = num_workers > 1 or "GCN_SEED" in os.environ
     if PARALLEL and not is_worker:
-        metrics = [c['metric'] for c in grid_configs]
+        metrics = [_results_stem(c['metric']) for c in grid_configs]
         if PARALLEL_MODE == "seed":
             _run_parallel_seeds(
                 seeds=SEEDS, max_concurrent=MAX_CONCURRENT,
@@ -680,6 +673,9 @@ def main():
     # parallel run and handled sequentially later.
     if PRODUCTS_END is not None:
         PRODUCTS_TO_TEST = PRODUCTS_TO_TEST[:PRODUCTS_END]
+    # Neighbour pool = the evaluated products, fixed BEFORE any redistribution
+    # or sharding narrows the list this process evaluates.
+    pool_items = [int(p) for p, _ in PRODUCTS_TO_TEST]
 
     # ── Re-distribution: narrow to the leftover of previous split(s), stage by
     # stage, preserving order so the subsequent re-shard stays balanced.  Runs
@@ -714,6 +710,20 @@ def main():
         index='item_id', columns=DATE_COL, values=TARGET_COL, aggfunc='sum'
     ).fillna(0)
     df_wide_global.columns = pd.to_datetime(df_wide_global.columns).strftime('%Y-%m-%d')
+    if NEIGHBOUR_POOL == 'targets':
+        missing = sorted(set(pool_items) - set(df_wide_global.index))
+        if missing:
+            raise ValueError(f"pool products missing from the data: {missing}")
+        df_wide_global = df_wide_global.loc[pool_items]
+    print(f"Neighbour pool: {NEIGHBOUR_POOL} ({len(df_wide_global)} products) | "
+          f"neighbour futures: {NEIGHBOUR_FUTURES}")
+    joint_mode = NEIGHBOUR_FUTURES == 'predicted'
+    if joint_mode and len(PRODUCTS_TO_TEST) != len(pool_items):
+        raise ValueError(f"joint rollout needs every pool product in this process: "
+                         f"{len(PRODUCTS_TO_TEST)} of {len(pool_items)} assigned")
+    # Pool runs train on different graphs: keep their checkpoints / diagnostics
+    # / Graph2Vec embedding cache apart from the all-pool ones.
+    pool_tag = "" if NEIGHBOUR_POOL == 'all' else f"_pool{len(pool_items)}"
 
     Lcols = len(df_wide_global.columns)
     global_train_start_idx = max(0, Lcols - forecast_horizon - val_size - train_size)
@@ -750,7 +760,7 @@ def main():
     _done_keys: set = set()
     _resume_csvs: set = set()
     for _cfg in grid_configs:
-        _m = _cfg['metric']
+        _m = _results_stem(_cfg['metric'])
         _resume_csvs.add(os.path.join(SCRIPT_DIR, f"{_m}.csv"))           # merged
         _resume_csvs.update(_glob_mod.glob(os.path.join(SCRIPT_DIR, f"{_m}_w*.csv")))  # all shards
     for _resume_csv in sorted(_resume_csvs):
@@ -776,7 +786,8 @@ def main():
               f"matching runs will be skipped.")
 
     # ── Timing bookkeeping ───────────────────────────────────────────────
-    timings_csv_path = os.path.join(SCRIPT_DIR, f"timings{worker_csv_suffix}.csv")
+    _timing_tag = _results_stem("")          # "" or "_targetpool_<mode>"
+    timings_csv_path = os.path.join(SCRIPT_DIR, f"timings{_timing_tag}{worker_csv_suffix}.csv")
     product_times = []          # (product_id, store_id, seed, seconds)
     total_t0 = time.time()
 
@@ -806,7 +817,191 @@ def main():
     total_units = len(PRODUCTS_TO_TEST) * len(seeds_to_run)
     units_done = 0
 
-    for (product_id, store_id), seed in itertools.product(PRODUCTS_TO_TEST, seeds_to_run):
+    def _is_done(resume_key):
+        """Resume check.  In joint mode a (seed, variant, config) group is one
+        rollout over every pool product, so it counts as done only when every
+        product has its row; otherwise the whole group is retrained."""
+        if not joint_mode:
+            return resume_key in _done_keys
+        return all((str(p), str(s)) + tuple(resume_key[2:]) in _done_keys
+                   for p, s in PRODUCTS_TO_TEST)
+
+    def _finalize_result(rec, forecast):
+        """Metrics, plot bookkeeping and the CSV row for one (product, seed, variant)."""
+        test = rec['test']
+        valid_mask     = ~np.isnan(forecast)
+        valid_test     = test[valid_mask]
+        valid_forecast = np.array(forecast)[valid_mask]
+
+        rmse = mae = bias = score = pocid = None
+        try:
+            rmse, mae, bias, score, pocid = compute_metrics(valid_test, valid_forecast)
+        except Exception:
+            if len(valid_test) > 0:
+                rmse  = float(np.sqrt(mean_squared_error(valid_test, valid_forecast)))
+                mae   = float(mean_absolute_error(valid_test, valid_forecast))
+                bias  = float(np.mean(valid_forecast - valid_test))
+                score = float(r2_score(valid_test, valid_forecast))
+
+        inf_threshold = rec['inf_threshold']
+        current_threshold = rec['current_threshold']
+        current_percentile = rec['current_percentile']
+        th_str = f"{inf_threshold:.4f}" if inf_threshold is not None else "N/A"
+        param_str_label = (f"th:{current_threshold}" if rec['is_threshold_mode']
+                           else f"pct:{current_percentile} (val:{th_str})")
+        az_str = "ablation" if rec['ablate_z'] else "full"
+        label_name = (f"{rec['model_variant']}|{param_str_label}|w:{rec['window_size']}"
+                      f"|st:{rec['step_size']}|e:{rec['enable_edges']}"
+                      f"|2nd:{rec['enable_second_degree']}|nf:{rec['node_feature_mode']}|az:{az_str}")
+
+        res = rec['results']
+        res['forecasts'][label_name]    = forecast
+        res['train_losses'][label_name] = rec['train_losses']
+        res['val_losses'][label_name]   = rec['val_losses']
+        res['rmse'][label_name]         = rmse
+        res['mae'][label_name]          = mae
+        res['bias'][label_name]         = bias
+        res['score'][label_name]        = score
+        res['pocid'][label_name]        = pocid
+
+        # Per-step neighbourhood size (graph variants only; empty for ablation).
+        # Counts feed the dedicated plot_results panel; ids feed the hover.
+        step_nbr_log = rec['step_nbr_log']
+        if step_nbr_log:
+            _sorted_log = sorted(step_nbr_log, key=lambda e: e['step'])
+            res['neighbour_counts'][label_name] = [e['n_neighbours'] for e in _sorted_log]
+            # Hover (keyed by threshold, variant-agnostic): last graph variant
+            # for this threshold wins - they share the topology.
+            if current_threshold is not None:
+                rec['all_step_neighbours'][current_threshold] = {
+                    e['step']: e['neighbours'] for e in _sorted_log
+                }
+
+        print(f"Finished {rec['model_variant']} product={rec['product_id']} "
+              f"{rec['metric']} @ {rec['param_val']} -> RMSE: {rmse}")
+
+        # In joint mode a partially finished group is recomputed in full; rows
+        # already written by the earlier run are not duplicated.
+        if joint_mode and rec['resume_key'] in _done_keys:
+            return
+        # ── Append to persistent CSV (per metric, per worker) ────
+        csv_results_path = os.path.join(
+            SCRIPT_DIR, f"{_results_stem(rec['metric'])}{worker_csv_suffix}.csv")
+        file_exists = os.path.exists(csv_results_path)
+        with open(csv_results_path, 'a', newline='') as csvfile:
+            writer = csv.writer(csvfile)
+            if not file_exists:
+                writer.writerow([
+                    "product_id", "store_id", "seed", "metric", "model_variant",
+                    "window_size", "step_size", "threshold", "percentile",
+                    "enable_edges", "enable_second_degree", "ablate_z",
+                    "node_feature_mode",
+                    "rmse", "mae", "bias", "r2_score", "pocid",
+                ])
+            writer.writerow([
+                rec['product_id'], rec['store_id'], rec['seed'], rec['metric'],
+                rec['model_variant'], rec['window_size'], rec['step_size'],
+                current_threshold if current_threshold is not None else "",
+                current_percentile if current_percentile is not None else "",
+                rec['enable_edges'], rec['enable_second_degree'], rec['ablate_z'],
+                rec['node_feature_mode'],
+                rmse, mae, bias, score, pocid,
+            ])
+
+    def _plot_config(job):
+        """Merged overlay plot of every variant of one (product, seed, metric)."""
+        if not SAVE_PLOTS:
+            return
+        df_p, metric, product_id = job['df_p'], job['metric'], job['product_id']
+        thresholds, percentiles = job['thresholds'], job['percentiles']
+        train_index = df_p[DATE_COL][job['train_slice']].values
+        val_index   = df_p[DATE_COL][job['val_slice']].values
+        test_index  = df_p[DATE_COL][job['test_slice']].values
+
+        # Group every (variant, ablate_z, threshold) result by (w, s) so a
+        # single overlay shows all variants + their ablations together.
+        # Each label_name already carries the variant, so labels stay unique.
+        grouped_results = {}
+        for (mv, az, pv, w, s), res_dicts in job['results_by_w_s'].items():
+            gkey = (w, s)
+            if gkey not in grouped_results:
+                grouped_results[gkey] = {
+                    'forecasts': {}, 'train_losses': {}, 'val_losses': {},
+                    'rmse': {}, 'mae': {}, 'bias': {}, 'score': {}, 'pocid': {},
+                    'neighbour_counts': {},
+                }
+            for k in grouped_results[gkey]:
+                grouped_results[gkey][k].update(res_dicts[k])
+
+        for (w, s), src in grouped_results.items():
+            if not src['forecasts']:
+                continue
+            raw_str = ("_".join(map(str, thresholds))
+                       if thresholds is not None and len(thresholds) > 0 and percentiles is None
+                       else "_".join(map(str, percentiles)))
+            values_str = hashlib.md5(raw_str.encode()).hexdigest()[:8]
+            sub_dir = os.path.join(
+                job['grid_search_plots_dir'], infer_metric_type(metric),
+                f'window_{w}', f'step_{s}', f'item_{product_id}', values_str,
+                f"exp_{job['seed']}",
+            )
+            os.makedirs(sub_dir, exist_ok=True)
+            merged = {k: dict(v) for k, v in src.items()}
+            merged_path = os.path.join(
+                sub_dir, f"item_{product_id}_{_results_stem(metric)}_all_configs_merged.html",
+            )
+            print(f"Saving merged overlay plot to: {os.path.abspath(merged_path)}")
+            plot_results(
+                job['train'], job['val'], job['test'], merged['forecasts'],
+                train_index, val_index, test_index,
+                merged['train_losses'], merged['val_losses'],
+                metric=metric, embedding_strategy='gcn_perstep',
+                window_size=w, step_size=s, threshold=None, percentile=None,
+                target_col=TARGET_COL,
+                title=(f'GCN/GAT × LSTM/MLP vs Ablation (z=0) — {metric} | '
+                       f'neighbours {NEIGHBOUR_POOL}/{NEIGHBOUR_FUTURES} | '
+                       f'W={w} | S={s} | Item={product_id}'),
+                save_path=merged_path,
+                rmse=merged['rmse'], mae=merged['mae'],
+                bias=merged['bias'], score=merged['score'],
+                pocid=merged['pocid'],
+                neighbour_series=job['neighbour_series'] or None,
+                all_step_neighbours=job['all_step_neighbours'] or None,
+                neighbour_counts=merged.get('neighbour_counts'),
+            )
+
+    # ── Joint rollout bookkeeping (NEIGHBOUR_FUTURES='predicted') ─────────
+    # Phase A (the loop below) trains every pool product and leaves its rollout
+    # as an unstarted step generator in _joint_groups; phase B (_flush_joint, at
+    # each seed change and at the end) steps all products of a group together.
+    _joint_groups = {}       # group key -> {'panel': DataFrame, 'members': [...]}
+    _deferred_plots = []     # plot jobs waiting for their forecasts
+
+    def _flush_joint():
+        for gkey, grp in _joint_groups.items():
+            print(f"\n[JOINT] rollout seed={gkey[0]} {gkey[1:]}: "
+                  f"{len(grp['members'])} products x {forecast_horizon} steps")
+            t0 = time.time()
+            forecasts = joint_recursive_rollout(grp['members'], grp['panel'], forecast_horizon)
+            print(f"[JOINT] done in {time.time() - t0:.1f} s")
+            for m in grp['members']:
+                _finalize_result(m['rec'], forecasts[m['product_id']])
+        _joint_groups.clear()
+        for job in _deferred_plots:
+            _plot_config(job)
+        _deferred_plots.clear()
+
+    if joint_mode:
+        # Seed-outer: one seed's 60 models are trained, then rolled out jointly.
+        _units = [(p, s) for s in seeds_to_run for p in PRODUCTS_TO_TEST]
+    else:
+        _units = list(itertools.product(PRODUCTS_TO_TEST, seeds_to_run))
+    _prev_seed = None
+
+    for (product_id, store_id), seed in _units:
+        if joint_mode and seed != _prev_seed and _joint_groups:
+            _flush_joint()
+        _prev_seed = seed
         if (product_id, store_id) != _graph_cache_product:
             _graph_cache = {}
             _graph2vec_cache = {}
@@ -848,16 +1043,7 @@ def main():
                         _k = (str(product_id), str(store_id), str(seed), _m, _mv,
                               str(_w), str(_s), _ct, _cp,
                               str(_ee), str(_esd), str(_az), _nfm)
-                        if _k not in _done_keys:
-                            return False
-                    for _bv in (
-                        (["lstm_baseline"] if RUN_LSTM_BASELINE else []) +
-                        (["mlp_baseline"]  if RUN_MLP_BASELINE  else []) +
-                        _extra_baseline_names()
-                    ):
-                        _bk = (str(product_id), str(store_id), str(seed), _m, _bv,
-                               "", "", "", "", "", "", "", "")
-                        if _bk not in _done_keys:
+                        if not _is_done(_k):
                             return False
                 return True
             if _check_all_done_for_product():
@@ -908,12 +1094,6 @@ def main():
             else:
                 exog_train_by_head[_head] = exog_val_by_head[_head] = exog_test_by_head[_head] = None
                 exog_scalers_by_head[_head] = None
-        # Aliases used by the LSTM baseline (always lstm head).
-        exog_train_scaled = exog_train_by_head['lstm']
-        exog_val_scaled   = exog_val_by_head['lstm']
-        exog_test_scaled  = exog_test_by_head['lstm']
-        exog_scaler       = exog_scalers_by_head['lstm']
-
         product_t0 = time.time()
 
         best_models_dir_base  = os.path.join(SCRIPT_DIR, 'best_models')
@@ -921,258 +1101,6 @@ def main():
 
         # GCN+LSTM requires a graph for every config — no_emb baseline is dropped.
         all_configs = list(grid_configs)
-
-        # ── LSTM Baseline (run once per product) ──────────────────────────
-        _bl_forecast = None
-        _bl_t_losses: list = []
-        _bl_v_losses: list = []
-        _bl_rmse = _bl_mae = _bl_bias = _bl_score = _bl_pocid = None
-        if RUN_LSTM_BASELINE:
-            print(f"\n{'='*60}")
-            print("Running LSTM Baseline...")
-            print(f"{'='*60}")
-            lstm_input_bl = 1 + (len(EXOG_COLS_LSTM) if EXOG_COLS_LSTM else 0)
-            # Re-seed so this model's init is independent of anything that drew
-            # from the shared RNG stream earlier in this product/seed iteration.
-            torch.manual_seed(seed)
-            np.random.seed(seed % (2**32))
-            random.seed(seed)
-            if torch.cuda.is_available():
-                torch.cuda.manual_seed_all(seed)
-            bl_model = LSTMBaseline(
-                input_size=lstm_input_bl,
-                hidden_size=HIDDEN_SIZE,
-                num_layers=NUM_LAYERS,
-                dropout=DROPOUT_LSTM,
-            ).to(device)
-            bl_train_ds = LSTMBaselineDataset(train_scaled, exog_train_scaled if EXOG_COLS_LSTM else None, lookback_window)
-            bl_val_ds   = LSTMBaselineDataset(val_scaled,   exog_val_scaled   if EXOG_COLS_LSTM else None, lookback_window)
-            bl_train_loader = DataLoader(bl_train_ds, batch_size=BATCH_SIZE, shuffle=False)
-            bl_val_loader   = DataLoader(bl_val_ds,   batch_size=BATCH_SIZE, shuffle=False)
-            bl_optimizer = torch.optim.AdamW(bl_model.parameters(), lr=LEARNING_RATE_LSTM)
-            bl_scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
-                bl_optimizer, mode='min', factor=0.5, patience=PATIENCE // 3,
-            )
-            bl_model_path = os.path.join(
-                best_models_dir_base,
-                f"lstm_baseline_{product_id}_{store_id}_exp{seed}.pth",
-            )
-            # Loss curves are persisted alongside the checkpoint (mirrors the
-            # variant *_history.pkl) so the overlay plot still shows train/val
-            # loss when the baseline is reloaded instead of retrained.
-            bl_history_path = bl_model_path.replace(".pth", "_history.pkl")
-            if os.path.exists(bl_model_path):
-                print(f"Loading existing LSTM baseline from {bl_model_path}...")
-                bl_model.load_state_dict(torch.load(bl_model_path, map_location=device))
-                if os.path.exists(bl_history_path):
-                    with open(bl_history_path, 'rb') as _bl_hf:
-                        _bl_hist = pickle.load(_bl_hf)
-                    _bl_t_losses = _bl_hist.get('train_losses', [])
-                    _bl_v_losses = _bl_hist.get('val_losses', [])
-            else:
-                bl_model, _bl_t_losses, _bl_v_losses, _, _ = train_lstm_baseline(
-                    epochs=EPOCHS, model=bl_model,
-                    train_loader=bl_train_loader, val_loader=bl_val_loader,
-                    exog_cols=EXOG_COLS_LSTM,
-                    criterion=nn.MSELoss(), criterion2=nn.MSELoss(),
-                    optimizer=bl_optimizer, device=device,
-                    best_model_path=bl_model_path,
-                    scheduler=bl_scheduler, patience=PATIENCE,
-                )
-                bl_model.load_state_dict(torch.load(bl_model_path, map_location=device))
-                with open(bl_history_path, 'wb') as _bl_hf:
-                    pickle.dump({'train_losses': _bl_t_losses,
-                                 'val_losses': _bl_v_losses}, _bl_hf)
-
-            exog_test_raw = df_p[EXOG_COLS_LSTM][test_slice].values if EXOG_COLS_LSTM else None
-            _bl_forecast, _ = recursive_forecast_lstm_baseline(
-                model=bl_model,
-                test_start_idx=test_start_idx,
-                seq_length=lookback_window,
-                val_scaled=val_scaled,
-                exog_val_scaled=exog_val_scaled if EXOG_COLS_LSTM else None,
-                exog_test_scaled=exog_test_scaled if EXOG_COLS_LSTM else None,
-                exog_test=exog_test_raw,
-                scaler=scaler,
-                exog_scaler=exog_scaler if EXOG_COLS_LSTM else None,
-                df_product=df_p,
-                device=device,
-                exog_cols=EXOG_COLS_LSTM,
-                forecast_window=forecast_horizon,
-                item_id=product_id,
-                store_id=store_id,
-                loss_type='MSELoss',
-                script_dir=SCRIPT_DIR,
-            )
-            _bl_arr   = np.array(_bl_forecast, dtype=float)
-            _bl_valid = ~np.isnan(_bl_arr)
-            if _bl_valid.any():
-                # Use the same compute_metrics as the GCN path so score (the
-                # weighted composite, not r2) and pocid are directly comparable.
-                _bl_rmse, _bl_mae, _bl_bias, _bl_score, _bl_pocid = compute_metrics(
-                    test[_bl_valid], _bl_arr[_bl_valid]
-                )
-                _bl_rmse  = float(_bl_rmse)
-                _bl_mae   = float(_bl_mae)
-                _bl_bias  = float(_bl_bias)
-                _bl_score = float(_bl_score)
-                _bl_pocid = float(_bl_pocid)
-                print(f"LSTM Baseline RMSE: {_bl_rmse:.4f}")
-
-        # ── MLP Baseline (run once per product) ───────────────────────────
-        _mlp_forecast = None
-        _mlp_t_losses: list = []
-        _mlp_v_losses: list = []
-        _mlp_rmse = _mlp_mae = _mlp_bias = _mlp_score = _mlp_pocid = None
-        if RUN_MLP_BASELINE:
-            print(f"\n{'='*60}")
-            print("Running MLP Baseline...")
-            print(f"{'='*60}")
-            # Type-aware exog scaler (pass-through for binary/cyclical, MinMax
-            # for continuous) — required by the MLP_Baseline train/inference API.
-            mlp_exog_scaler = ExogenousScaler(continuous_strategy='minmax')
-            mlp_exog_scaler.fit(df_p[EXOG_COLS_MLP].iloc[train_slice], EXOG_COLS_MLP)
-
-            # Re-seed so the MLP baseline's init is independent of the LSTM
-            # baseline (which drew from the same RNG stream just above).
-            torch.manual_seed(seed)
-            np.random.seed(seed % (2**32))
-            random.seed(seed)
-            if torch.cuda.is_available():
-                torch.cuda.manual_seed_all(seed)
-
-            mlp_cfg = TrainConfig(
-                lookback=lookback_window,
-                horizon=1,
-                batch_size=BATCH_SIZE,
-                train_size=train_size,
-                val_size=val_size,
-                lr=LEARNING_RATE_MLP,
-                dropout=DROPOUT_MLP,
-                epochs=EPOCHS,
-                patience=PATIENCE,
-                hidden_sizes=MLP_HIDDEN_SIZES,
-                device=str(device),
-            )
-            # Same checkpoint path that train_mlp_forecaster writes internally:
-            # best_models/seed_{seed}/mse/mlp_product_{product_id}_{store_id}.pth
-            # (relative to cwd, matching the function's own save logic).
-            mlp_bl_model_path = os.path.abspath(os.path.join(
-                'best_models', f'seed_{seed}', 'mse',
-                f'mlp_product_{product_id}_{store_id}.pth',
-            ))
-            # Loss curves are persisted alongside the checkpoint (mirrors the
-            # variant *_history.pkl) so the overlay plot still shows train/val
-            # loss when the baseline is reloaded instead of retrained.
-            mlp_bl_history_path = mlp_bl_model_path.replace(".pth", "_history.pkl")
-            if os.path.exists(mlp_bl_model_path):
-                print(f"Loading existing MLP baseline from {mlp_bl_model_path}...")
-                _c_in = 1 + len(EXOG_COLS_MLP)
-                mlp_model = TimeDistributedMLPForecaster(
-                    in_channels=_c_in,
-                    hidden_sizes=MLP_HIDDEN_SIZES,
-                    dropout=DROPOUT_MLP,
-                    activation="relu",
-                ).to(device)
-                mlp_model.load_state_dict(torch.load(mlp_bl_model_path, map_location=device))
-                mlp_model.eval()
-                if os.path.exists(mlp_bl_history_path):
-                    with open(mlp_bl_history_path, 'rb') as _mlp_hf:
-                        _mlp_hist = pickle.load(_mlp_hf)
-                    _mlp_t_losses = _mlp_hist.get('train_losses', [])
-                    _mlp_v_losses = _mlp_hist.get('val_losses', [])
-                else:
-                    _mlp_t_losses, _mlp_v_losses = [], []
-            else:
-                mlp_model, _, _mlp_t_losses, _mlp_v_losses, _ = train_mlp_forecaster(
-                    df=df_p, cfg=mlp_cfg, seed=seed, loss_type='mse',
-                    product_id=f"{product_id}_{store_id}", scaler=scaler, target_channel=0,
-                    target_col=TARGET_COL, exog_cols=EXOG_COLS_MLP, test_size=forecast_horizon,
-                    exog_scaler=mlp_exog_scaler,
-                )
-                os.makedirs(os.path.dirname(mlp_bl_history_path), exist_ok=True)
-                with open(mlp_bl_history_path, 'wb') as _mlp_hf:
-                    pickle.dump({'train_losses': _mlp_t_losses,
-                                 'val_losses': _mlp_v_losses}, _mlp_hf)
-
-            # Leak-safe recursive inference: lag/rolling cols are recomputed from
-            # the running prediction buffer, never from ground-truth test. Full
-            # train+val target history is passed so long lags resolve correctly.
-            _mlp_hist_target = np.concatenate([train, val]).astype(np.float32)
-            _mlp_hist_exog   = df_p[EXOG_COLS_MLP].iloc[val_slice].iloc[-lookback_window:].reset_index(drop=True)
-            _mlp_future_exog = df_p[EXOG_COLS_MLP].iloc[test_slice].reset_index(drop=True)
-
-            _mlp_forecast = recursive_inference_dynamic_exog(
-                model=mlp_model,
-                target_scaler=scaler,
-                exog_scaler=mlp_exog_scaler,
-                exog_cols=EXOG_COLS_MLP,
-                history_target_unscaled=_mlp_hist_target,
-                history_exog_unscaled=_mlp_hist_exog,
-                future_exog_unscaled=_mlp_future_exog,
-                target_channel=0,
-                device=str(device),
-            )
-            _mlp_arr   = np.array(_mlp_forecast, dtype=float)
-            _mlp_valid = ~np.isnan(_mlp_arr)
-            if _mlp_valid.any():
-                # Same compute_metrics as the GCN/LSTM paths so score (the weighted
-                # composite, not r2) and pocid are directly comparable.
-                _mlp_rmse, _mlp_mae, _mlp_bias, _mlp_score, _mlp_pocid = compute_metrics(
-                    test[_mlp_valid], _mlp_arr[_mlp_valid]
-                )
-                _mlp_rmse  = float(_mlp_rmse)
-                _mlp_mae   = float(_mlp_mae)
-                _mlp_bias  = float(_mlp_bias)
-                _mlp_score = float(_mlp_score)
-                _mlp_pocid = float(_mlp_pocid)
-                print(f"MLP Baseline RMSE: {_mlp_rmse:.4f}")
-
-        # ── Reviewer baselines (graph-free, metric-independent) ───────────
-        # Run once per product/seed; rows are written per metric CSV below,
-        # exactly like the LSTM/MLP baselines.  Skipped when every metric CSV
-        # already holds the row (resume).
-        def _bl_key(_name, _metric):
-            return (str(product_id), str(store_id), str(seed), _metric, _name,
-                    "", "", "", "", "", "", "", "")
-
-        def _bl_metrics(_forecast):
-            _arr = np.asarray(_forecast, dtype=float)
-            _ok = ~np.isnan(_arr)
-            if not _ok.any():
-                return None
-            return tuple(float(v) for v in compute_metrics(test[_ok], _arr[_ok]))
-
-        _extra_bl_rows = {}          # name -> (rmse, mae, bias, score, pocid)
-        _metrics_all = [c['metric'] for c in grid_configs]
-        _univariate_jobs = (
-            (['seasonal_naive'] if RUN_SEASONAL_NAIVE else []) +
-            (['dlinear'] if RUN_DLINEAR else []) +
-            (['patchtst'] if RUN_PATCHTST else [])
-        )
-        for _name in _univariate_jobs:
-            if all(_bl_key(_name, _m) in _done_keys for _m in _metrics_all):
-                continue
-            print(f"\n{'='*60}\nRunning {_name} baseline...\n{'='*60}")
-            if _name == 'seasonal_naive':
-                _fc = RB.seasonal_naive_forecast(np.concatenate([train, val]), forecast_horizon)
-            else:
-                # Same LR / scheduler / dropout as the matching graph hybrids.
-                _common = dict(
-                    seed=seed, lookback=lookback_window,
-                    train_scaled=train_scaled, val_scaled=val_scaled, scaler=scaler,
-                    horizon=forecast_horizon, device=device, epochs=EPOCHS,
-                    patience=PATIENCE, batch_size=BATCH_SIZE, lr=LEARNING_RATE_MODERN,
-                    use_scheduler=USE_LR_SCHEDULER_MODERN,
-                )
-                if _name == 'dlinear':
-                    _fc, _, _ = run_dlinear_baseline(**_common)
-                else:
-                    _fc, _, _ = run_patchtst_baseline(dropout=DROPOUT_MODERN, **_common)
-            _res = _bl_metrics(_fc)
-            if _res is not None:
-                _extra_bl_rows[_name] = _res
-                print(f"{_name} RMSE: {_res[0]:.4f}  POCID: {_res[4]:.4f}")
 
         for config in all_configs:
             metric      = config['metric']
@@ -1188,102 +1116,6 @@ def main():
             
             grid_search_plots_dir = os.path.join(SCRIPT_DIR, 'grid_search_plots', f'seed_{seed}', f'product_{product_id}_store_{store_id}')
             os.makedirs(grid_search_plots_dir, exist_ok=True)
-
-            # ── Persist baseline results to the per-metric CSV ───────────
-            # Baselines are graph-free, so all graph/threshold columns are left
-            # blank.  Written once per (product, seed, metric), same schema as
-            # the variant rows below, so everything lives in one CSV.
-            _baseline_rows = []
-            if _bl_forecast is not None:
-                _baseline_rows.append(
-                    ("lstm_baseline", _bl_rmse, _bl_mae, _bl_bias, _bl_score, _bl_pocid))
-            if _mlp_forecast is not None:
-                _baseline_rows.append(
-                    ("mlp_baseline", _mlp_rmse, _mlp_mae, _mlp_bias, _mlp_score, _mlp_pocid))
-            for _name, _res in _extra_bl_rows.items():
-                _baseline_rows.append((_name, *_res))
-
-            # ── Neighbour-multivariate baselines (metric-dependent) ──────
-            # Graph-free hybrid heads fed the top-K neighbours' demand as plain
-            # channels.  Neighbours are ranked with THIS config's metric on the
-            # product's TRAINING columns only, in the same scale the graph uses.
-            if RUN_NBR_BASELINES:
-                _nbr_names = {
-                    _mode: [f'nbr_lstm{"" if _mode == "observed" else "_snaive"}',
-                            f'nbr_mlp{"" if _mode == "observed" else "_snaive"}']
-                    for _mode in NBR_FUTURE_MODES
-                }
-                if not all(_bl_key(_n, metric) in _done_keys
-                           for _ns in _nbr_names.values() for _n in _ns):
-                    _m_type = infer_metric_type(metric)
-                    _rank_df = df_wide_scaled if _m_type == 'distance' else df_wide_global
-                    _p_off = df_wide_global.shape[1] - len(df_p)
-                    _nbr_ids = RB.select_topk_neighbours(
-                        _rank_df, product_id,
-                        _p_off + train_start_idx, _p_off + val_start_idx,
-                        metric, _m_type,
-                        compute_distances_1vsAll if _m_type == 'distance'
-                        else compute_similarities_1vsAll,
-                        NBR_TOP_K,
-                    )
-                    print(f"[nbr] top-{NBR_TOP_K} {metric} neighbours of {product_id}: {_nbr_ids}")
-                    _hist_raw = np.concatenate([train, val]).astype(np.float32)
-                    for _mode, (_n_lstm, _n_mlp) in _nbr_names.items():
-                        _ex_tr, _ex_va, _ex_fu = RB.neighbour_channels(
-                            df_wide_global, _nbr_ids, _p_off,
-                            train_slice, val_slice, test_slice, future_mode=_mode,
-                        )
-                        for _name, _head in ((_n_lstm, 'lstm'), (_n_mlp, 'mlp')):
-                            if _bl_key(_name, metric) in _done_keys:
-                                continue
-                            print(f"\n{'='*60}\nRunning {_name} baseline...\n{'='*60}")
-                            _fc, _, _ = RB.run_window_baseline(
-                                f'nbr_{_head}', seed=seed, lookback=lookback_window,
-                                train_scaled=train_scaled, val_scaled=val_scaled,
-                                scaler=scaler, horizon=forecast_horizon, device=device,
-                                epochs=EPOCHS, patience=PATIENCE, batch_size=BATCH_SIZE,
-                                lr=LEARNING_RATE_LSTM if _head == 'lstm' else LEARNING_RATE_MLP,
-                                use_scheduler=(USE_LR_SCHEDULER_LSTM if _head == 'lstm'
-                                               else USE_LR_SCHEDULER_MLP),
-                                exog_train=exog_train_by_head[_head],
-                                exog_val=exog_val_by_head[_head],
-                                exog_test=exog_test_by_head[_head],
-                                exog_scaler=exog_scalers_by_head[_head],
-                                exog_cols=EXOG_COLS_LSTM if _head == 'lstm' else EXOG_COLS_MLP,
-                                extra_train=_ex_tr, extra_val=_ex_va, extra_future=_ex_fu,
-                                target_history_unscaled=_hist_raw,
-                                hidden_size=HIDDEN_SIZE, num_layers=NUM_LAYERS,
-                                dropout_lstm=DROPOUT_LSTM, dropout_mlp=DROPOUT_MLP,
-                                mlp_hidden_sizes=MLP_HIDDEN_SIZES,
-                            )
-                            _res = _bl_metrics(_fc)
-                            if _res is not None:
-                                _baseline_rows.append((_name, *_res))
-                                print(f"{_name} RMSE: {_res[0]:.4f}  POCID: {_res[4]:.4f}")
-
-            if _baseline_rows:
-                baseline_csv_path = os.path.join(SCRIPT_DIR, f"{metric}{worker_csv_suffix}.csv")
-                _bl_file_exists = os.path.exists(baseline_csv_path)
-                with open(baseline_csv_path, 'a', newline='') as _bl_csvfile:
-                    _bl_writer = csv.writer(_bl_csvfile)
-                    if not _bl_file_exists:
-                        _bl_writer.writerow([
-                            "product_id", "store_id", "seed", "metric", "model_variant",
-                            "window_size", "step_size", "threshold", "percentile",
-                            "enable_edges", "enable_second_degree", "ablate_z",
-                            "node_feature_mode",
-                            "rmse", "mae", "bias", "r2_score", "pocid",
-                        ])
-                    for _mv, _r, _m, _b, _s, _p in _baseline_rows:
-                        _bl_key = (str(product_id), str(store_id), str(seed),
-                                   metric, _mv, "", "", "", "", "", "", "", "")
-                        if _bl_key in _done_keys:
-                            continue
-                        _bl_writer.writerow([
-                            product_id, store_id, seed, metric, _mv,
-                            "", "", "", "", "", "", "", "",
-                            _r, _m, _b, _s, _p,
-                        ])
 
             iterator = itertools.product(
                 MODEL_VARIANTS, ABLATE_Z_VALUES, params, window_sizes, step_sizes,
@@ -1341,7 +1173,7 @@ def main():
                     str(enable_edges), str(enable_second_degree), str(ablate_z),
                     node_feature_mode,
                 )
-                if _resume_key in _done_keys:
+                if _is_done(_resume_key):
                     print(f"[RESUME] Skipping {model_variant} ablate_z={ablate_z} "
                           f"product={product_id} store={store_id} seed={seed}")
                     continue
@@ -1425,6 +1257,8 @@ def main():
                             cat_labels=cat_labels_dict,
                             train_end_idx=global_val_start_idx,
                             save_embeddings=False,
+                            # pool runs must never load an all-pool embedding cache
+                            run_id=pool_tag[1:] or None,
                         )
                         print(f"Resolved graph2vec threshold={current_threshold}: {fixed_threshold}")
 
@@ -1521,16 +1355,16 @@ def main():
                         # reused for every day (node features still roll).
                         static_graph = None
                         if is_static:
-                            _w0, _w1 = RB.training_window_range(
+                            _w0, _w1 = training_window_range(
                                 product_offset + train_start_idx,
                                 product_offset + val_start_idx,
                                 window_size, step_size,
                             )
-                            static_graph = RB.build_static_consensus_graph(
+                            static_graph = build_static_consensus_graph(
                                 nx_graphs, product_id, _w0, _w1,
                                 top_k=STATIC_GRAPH_TOP_K,
                             )
-                            print(f"[static] graph over windows {_w0}..{_w1}: "
+                            print(f"[static] graph over windows [{_w0}, {_w1}): "
                                   f"{static_graph.degree(product_id)} neighbours, "
                                   f"{static_graph.number_of_edges()} edges, persistence "
                                   f"{[round(p, 2) for p in static_graph.graph['persistence']]}")
@@ -1542,7 +1376,9 @@ def main():
                             window_size=window_size, step_size=step_size,
                             node_feature_mode=node_feature_mode,
                         )
-                        if not is_static:   # same filename as the dynamic dump
+                        # Same filename for static / pool runs: dump only the
+                        # all-pool dynamic graphs so it is never overwritten.
+                        if not is_static and not pool_tag:
                             _save_node_features_csv(
                                 pyg_windows, product_id, store_id, metric,
                                 fixed_threshold, window_size, node_feature_mode, SCRIPT_DIR,
@@ -1661,7 +1497,7 @@ def main():
                                else f"pct_{current_percentile}")
                 base_name = (
                     f"best_{model_variant}_perstep_{prefix_star}{product_id}_{metric}"
-                    f"_w{window_size}_s{step_size}_{param_label}_nf{node_feature_mode}{res_tag}_exp{seed}"
+                    f"_w{window_size}_s{step_size}_{param_label}_nf{node_feature_mode}{res_tag}{pool_tag}_exp{seed}"
                 )
                 best_model_path = os.path.join(best_models_dir, f"{base_name}.pth")
                 history_path    = os.path.join(best_models_dir, f"{base_name}_history.pkl")
@@ -1687,7 +1523,7 @@ def main():
                     diag_csv_path = os.path.join(
                         product_diag_dir,
                         DIAG_CSV_NAME.replace(
-                            ".csv", f"_{model_variant}{diag_suffix}_exp{seed}.csv"
+                            ".csv", f"_{model_variant}{diag_suffix}{pool_tag}_exp{seed}.csv"
                         ),
                     )
                     # Mean number of edges per training window — characterises
@@ -1791,11 +1627,35 @@ def main():
                 # is rebuilt from window [d-W, d-1] with the target row = the
                 # model's own rolling predictions and every neighbour observed.
                 # None under ablation or for the graph2vec heads (which rebuild
-                # via recursive_forecast_graph2vec_perstep instead).
+                # via iter_graph2vec_perstep instead).
+                # Panel the rollout reads the NEIGHBOURS from: the observed data,
+                # or in joint mode a panel shared by every pool product of this
+                # (seed, variant, config) whose test columns get filled with the
+                # products' own forecasts step by step (joint_rollout.py).
+                rollout_df_wide = None if ablate_z else current_df_wide
+                joint_grp = None
+                first_forecast_col = product_offset + test_start_idx
+                if joint_mode and not ablate_z:
+                    joint_key = (seed, metric, model_variant, param_val, window_size, step_size,
+                                 enable_edges, enable_second_degree, node_feature_mode)
+                    joint_grp = _joint_groups.get(joint_key)
+                    if joint_grp is None:
+                        joint_grp = _joint_groups[joint_key] = {
+                            'panel': make_prediction_panel(current_df_wide, first_forecast_col),
+                            'first_forecast_col': first_forecast_col,
+                            'members': [],
+                        }
+                    if joint_grp['first_forecast_col'] != first_forecast_col:
+                        raise ValueError(
+                            f"product {product_id} starts forecasting at column {first_forecast_col}, "
+                            f"the joint panel at {joint_grp['first_forecast_col']}: "
+                            "all pool products must share the test period")
+                    rollout_df_wide = joint_grp['panel']
+
                 gcn_rebuild_ctx = None
                 if not ablate_z and not is_graph2vec and initial_target_window is not None:
                     gcn_rebuild_ctx = dict(
-                        df_wide=current_df_wide,
+                        df_wide=rollout_df_wide,
                         cat_labels=cat_labels_dict,
                         target_id=product_id,
                         metric=metric,
@@ -1824,7 +1684,7 @@ def main():
                     # embedding (the frozen pre-built future graphs would leak the
                     # target's actual future values).  Head-agnostic: the LSTM and
                     # MLP graph2vec models share the forward contract.
-                    forecast = recursive_forecast_graph2vec_perstep(
+                    steps = iter_graph2vec_perstep(
                         model=model,
                         ts_seed=ts_seed,
                         initial_graphs=pyg_seed_graphs,
@@ -1833,7 +1693,7 @@ def main():
                         horizon=forecast_horizon,
                         device=device,
                         graph2vec_model=graph2vec_model,
-                        df_wide=current_df_wide,
+                        df_wide=rollout_df_wide,
                         cat_labels=cat_labels_dict,
                         target_id=product_id,
                         metric=metric,
@@ -1851,7 +1711,7 @@ def main():
                         neighbour_log_out=_step_nbr_log,
                     )
                 elif _data_head(model_variant) == 'lstm':
-                    forecast = _recursive_forecast_gcn_lstm_perstep(
+                    steps = iter_gcn_lstm_perstep(
                         model=model,
                         ts_seed=ts_seed,
                         initial_graphs=pyg_seed_graphs,
@@ -1871,7 +1731,7 @@ def main():
                         neighbour_log_out=_step_nbr_log,
                     )
                 else:
-                    forecast = _recursive_forecast_gcn_mlp_perstep(
+                    steps = iter_gcn_mlp_perstep(
                         model=model,
                         ts_seed=ts_seed,
                         initial_graphs=pyg_seed_graphs,
@@ -1892,161 +1752,49 @@ def main():
                         neighbour_log_out=_step_nbr_log,
                     )
 
-                valid_mask     = ~np.isnan(forecast)
-                valid_test     = test[valid_mask]
-                valid_forecast = np.array(forecast)[valid_mask]
+                # Everything the results step needs, bound NOW: in joint mode the
+                # rollout runs after this loop has moved on to other products.
+                rec = dict(
+                    product_id=product_id, store_id=store_id, seed=seed, metric=metric,
+                    model_variant=model_variant, window_size=window_size,
+                    step_size=step_size, param_val=param_val,
+                    is_threshold_mode=is_threshold_mode,
+                    current_threshold=current_threshold,
+                    current_percentile=current_percentile, inf_threshold=inf_threshold,
+                    enable_edges=enable_edges, enable_second_degree=enable_second_degree,
+                    ablate_z=ablate_z, node_feature_mode=node_feature_mode,
+                    test=test, train_losses=train_losses, val_losses=val_losses,
+                    results=results_by_w_s[key], all_step_neighbours=_all_step_neighbours,
+                    step_nbr_log=_step_nbr_log, resume_key=_resume_key,
+                )
+                if joint_grp is not None:
+                    # Phase A: model trained, rollout left as an unstarted generator.
+                    joint_grp['members'].append(dict(
+                        product_id=product_id, steps=steps, scaler=scaler,
+                        # raw units -> panel scale (z-score panel for distance metrics)
+                        df_scaler=(product_scalers[product_id]
+                                   if current_df_wide is df_wide_scaled else None),
+                        first_forecast_col=first_forecast_col, rec=rec,
+                    ))
+                    print(f"[JOINT] {model_variant} trained for product {product_id}; "
+                          f"rollout deferred until all {len(pool_items)} pool products are trained")
+                else:
+                    forecast = scaler.inverse_transform(
+                        np.array(list(steps), dtype=np.float32).reshape(-1, 1)).flatten()
+                    _finalize_result(rec, forecast)
 
-                rmse = mae = bias = score = pocid = None
-                try:
-                    rmse, mae, bias, score, pocid = compute_metrics(valid_test, valid_forecast)
-                except Exception:
-                    if len(valid_test) > 0:
-                        rmse  = float(np.sqrt(mean_squared_error(valid_test, valid_forecast)))
-                        mae   = float(mean_absolute_error(valid_test, valid_forecast))
-                        bias  = float(np.mean(valid_forecast - valid_test))
-                        score = float(r2_score(valid_test, valid_forecast))
-
-                th_str = f"{inf_threshold:.4f}" if inf_threshold is not None else "N/A"
-                param_str_label = (f"th:{current_threshold}" if is_threshold_mode
-                                   else f"pct:{current_percentile} (val:{th_str})")
-                az_str = "ablation" if ablate_z else "full"
-                label_name = (f"{model_variant}|{param_str_label}|w:{window_size}|st:{step_size}"
-                              f"|e:{enable_edges}|2nd:{enable_second_degree}|nf:{node_feature_mode}|az:{az_str}")
-
-                results_by_w_s[key]['forecasts'][label_name]    = forecast
-                results_by_w_s[key]['train_losses'][label_name] = train_losses
-                results_by_w_s[key]['val_losses'][label_name]   = val_losses
-                results_by_w_s[key]['rmse'][label_name]         = rmse
-                results_by_w_s[key]['mae'][label_name]          = mae
-                results_by_w_s[key]['bias'][label_name]         = bias
-                results_by_w_s[key]['score'][label_name]        = score
-                results_by_w_s[key]['pocid'][label_name]        = pocid
-
-                # ── Per-step neighbourhood size (graph variants only) ────────
-                # _step_nbr_log is empty for ablation (no graph branch); only the
-                # full GCN/GAT/Graph2Vec runs populate it.  Counts feed the
-                # dedicated plot_results panel; ids feed the per-step hover.
-                if _step_nbr_log:
-                    _sorted_log = sorted(_step_nbr_log, key=lambda e: e['step'])
-                    results_by_w_s[key]['neighbour_counts'][label_name] = [
-                        e['n_neighbours'] for e in _sorted_log
-                    ]
-                    # Hover (keyed by threshold, variant-agnostic): last graph
-                    # variant for this threshold wins — they share the topology.
-                    if current_threshold is not None:
-                        _all_step_neighbours[current_threshold] = {
-                            e['step']: e['neighbours'] for e in _sorted_log
-                        }
-
-                print(f"Finished {metric} @ {param_val} -> RMSE: {rmse}\n")
-
-                # ── Append to persistent CSV (per metric, per worker) ────
-                csv_results_path = os.path.join(SCRIPT_DIR, f"{metric}{worker_csv_suffix}.csv")
-                file_exists = os.path.exists(csv_results_path)
-                with open(csv_results_path, 'a', newline='') as csvfile:
-                    writer = csv.writer(csvfile)
-                    if not file_exists:
-                        writer.writerow([
-                            "product_id", "store_id", "seed", "metric", "model_variant",
-                            "window_size", "step_size", "threshold", "percentile",
-                            "enable_edges", "enable_second_degree", "ablate_z",
-                            "node_feature_mode",
-                            "rmse", "mae", "bias", "r2_score", "pocid",
-                        ])
-                    writer.writerow([
-                        product_id, store_id, seed, metric, model_variant,
-                        window_size, step_size,
-                        current_threshold if current_threshold is not None else "",
-                        current_percentile if current_percentile is not None else "",
-                        enable_edges, enable_second_degree, ablate_z,
-                        node_feature_mode,
-                        rmse, mae, bias, score, pocid,
-                    ])
-
-            # ── Per-metric combined plot (all thresholds) ────────────────
-            train_index = df_p[DATE_COL][train_slice].values
-            val_index   = df_p[DATE_COL][val_slice].values
-            test_index  = df_p[DATE_COL][test_slice].values
-
-            # Group every (variant, ablate_z, threshold) result by (w, s) so a
-            # single overlay shows all four variants + their ablations together.
-            # Each label_name already carries the variant, so labels stay unique.
-            grouped_results = {}
-            for (mv, az, pv, w, s), res_dicts in results_by_w_s.items():
-                gkey = (w, s)
-                if gkey not in grouped_results:
-                    grouped_results[gkey] = {
-                        'forecasts': {}, 'train_losses': {}, 'val_losses': {},
-                        'rmse': {}, 'mae': {}, 'bias': {}, 'score': {}, 'pocid': {},
-                        'neighbour_counts': {},
-                    }
-                for k in grouped_results[gkey]:
-                    grouped_results[gkey][k].update(res_dicts[k])
-
-            # ── Merged overlay: all variants + ablations on the same plot ────
-            if SAVE_PLOTS:
-                for (w, s), src in grouped_results.items():
-                    if not src['forecasts']:
-                        continue
-
-                    raw_str = ("_".join(map(str, thresholds))
-                               if thresholds is not None and len(thresholds) > 0 and percentiles is None
-                               else "_".join(map(str, percentiles)))
-                    values_str = hashlib.md5(raw_str.encode()).hexdigest()[:8]
-                    sub_dir = os.path.join(
-                        grid_search_plots_dir, metric_type, f'window_{w}', f'step_{s}',
-                        f'item_{product_id}', values_str, f'exp_{seed}',
-                    )
-                    os.makedirs(sub_dir, exist_ok=True)
-
-                    # All variant/ablation labels are already disambiguated by
-                    # label_name, so copy the grouped dict straight through.
-                    merged = {k: dict(v) for k, v in src.items()}
-
-                    # Add the LSTM baseline as a final overlay line
-                    if _bl_forecast is not None:
-                        merged['forecasts']['LSTM Baseline']    = _bl_forecast
-                        merged['train_losses']['LSTM Baseline'] = _bl_t_losses
-                        merged['val_losses']['LSTM Baseline']   = _bl_v_losses
-                        merged['rmse']['LSTM Baseline']         = _bl_rmse
-                        merged['mae']['LSTM Baseline']          = _bl_mae
-                        merged['bias']['LSTM Baseline']         = _bl_bias
-                        merged['score']['LSTM Baseline']        = _bl_score
-                        merged['pocid']['LSTM Baseline']        = _bl_pocid
-
-                    # Add the MLP baseline as a final overlay line
-                    if _mlp_forecast is not None:
-                        merged['forecasts']['MLP Baseline']    = _mlp_forecast
-                        merged['train_losses']['MLP Baseline'] = _mlp_t_losses
-                        merged['val_losses']['MLP Baseline']   = _mlp_v_losses
-                        merged['rmse']['MLP Baseline']         = _mlp_rmse
-                        merged['mae']['MLP Baseline']          = _mlp_mae
-                        merged['bias']['MLP Baseline']         = _mlp_bias
-                        merged['score']['MLP Baseline']        = _mlp_score
-                        merged['pocid']['MLP Baseline']        = _mlp_pocid
-
-                    merged_path = os.path.join(
-                        sub_dir,
-                        f"item_{product_id}_{metric}_all_configs_merged.html",
-                    )
-                    print(f"Saving merged overlay plot to: {os.path.abspath(merged_path)}")
-                    plot_results(
-                        train, val, test, merged['forecasts'],
-                        train_index, val_index, test_index,
-                        merged['train_losses'], merged['val_losses'],
-                        metric=metric, embedding_strategy='gcn_perstep',
-                        window_size=w, step_size=s, threshold=None, percentile=None,
-                        target_col=TARGET_COL,
-                        title=(f'GCN/GAT × LSTM/MLP vs Ablation (z=0) — '
-                               f'{metric} | W={w} | S={s} | Item={product_id}'),
-                        save_path=merged_path,
-                        rmse=merged['rmse'], mae=merged['mae'],
-                        bias=merged['bias'], score=merged['score'],
-                        pocid=merged['pocid'],
-                        neighbour_series=_neighbour_series if _neighbour_series else None,
-                        all_step_neighbours=_all_step_neighbours if _all_step_neighbours else None,
-                        neighbour_counts=merged.get('neighbour_counts'),
-                    )
+            plot_job = dict(
+                results_by_w_s=results_by_w_s, df_p=df_p, train=train, val=val, test=test,
+                train_slice=train_slice, val_slice=val_slice, test_slice=test_slice,
+                thresholds=thresholds, percentiles=percentiles,
+                grid_search_plots_dir=grid_search_plots_dir, metric=metric,
+                product_id=product_id, seed=seed,
+                neighbour_series=_neighbour_series, all_step_neighbours=_all_step_neighbours,
+            )
+            if joint_mode:
+                _deferred_plots.append(plot_job)      # forecasts arrive at _flush_joint
+            else:
+                _plot_config(plot_job)
 
         # ── Per-product timing ─────────────────────────────────────────────
         product_elapsed = time.time() - product_t0
@@ -2066,6 +1814,10 @@ def main():
               f"{units_done}/{total_units} done | {units_left} remaining "
               f"| elapsed {run_elapsed/60:.1f} min | avg {avg_per_unit/60:.2f} min/unit "
               f"| ETA {eta_seconds/60:.1f} min ({eta_seconds/3600:.2f} h)")
+
+    # Phase B for the last seed (earlier seeds were flushed at each seed change).
+    if _joint_groups:
+        _flush_joint()
 
     # ── Total timing & persist ────────────────────────────────────────────────
     total_elapsed = time.time() - total_t0

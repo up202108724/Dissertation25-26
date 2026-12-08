@@ -1,0 +1,15 @@
+\begin{table}[ht]
+\centering\small
+\caption{Omnibus tests with seeds pooled ($N=600$ product$\times$seed blocks) versus product-level blocks ($N=60$, seeds averaged). $W$: Kendall's coefficient of concordance (product level).}
+\label{tab:omnibus}
+\begin{tabular}{llrrrrr}
+\toprule
+Metric & Family & $\chi^2_{600}$ & $p_{600}$ & $\chi^2_{60}$ & $p_{60}$ & $W$ \\
+\midrule
+MAE & LSTM & 838.93 & 5.96e-178 & 129.14 & 1.95e-25 & 0.359 \\
+MAE & MLP & 1080.13 & 4.15e-230 & 148.41 & 1.67e-29 & 0.412 \\
+POCID & LSTM & 490.29 & 1.04e-102 & 78.29 & 8.05e-15 & 0.217 \\
+POCID & MLP & 209.53 & 1.77e-42 & 27.20 & 1.33e-04 & 0.076 \\
+\bottomrule
+\end{tabular}
+\end{table}

@@ -174,10 +174,37 @@ class CustomGraph2Vec:
                 substructures = [f"node_count_{G.number_of_nodes()}"]
                 
             # Use Doc2Vec's infer_vector to get embedding for this new document
-            inferred_vector = self.model.infer_vector(substructures, epochs=20, alpha=0.025)
+            inferred_vector = self._deterministic_infer_vector(substructures)
             inferred_embeddings.append(inferred_vector)
-            
+
         return np.array(inferred_embeddings)
+
+    def _deterministic_infer_vector(self, doc_words):
+        """``infer_vector`` whose result depends only on (seed, document).
+
+        gensim's ``infer_vector`` has two random sources:
+          * the starting vector, seeded with Python's built-in ``hash`` of the
+            document (``pseudorandom_weak_vector``), which is salted per process
+            unless PYTHONHASHSEED is set before the interpreter starts, so the
+            same graph got a different embedding in every run;
+          * negative sampling, which draws from the shared ``model.random``
+            stream, so a graph's embedding depended on how many graphs had been
+            inferred before it (and on other variants sharing the model).
+        Both are re-seeded here from an MD5 of (seed, document) before each call.
+        """
+        import gensim.models.doc2vec as _d2v
+        key = f"{self.seed}|{' '.join(doc_words)}"
+        orig_prv = _d2v.pseudorandom_weak_vector
+        _d2v.pseudorandom_weak_vector = (
+            lambda size, seed_string=None, hashfxn=None:
+            orig_prv(size, seed_string=key, hashfxn=deterministic_hash))
+        orig_random = self.model.random
+        self.model.random = np.random.RandomState(deterministic_hash(key))
+        try:
+            return self.model.infer_vector(doc_words, epochs=20, alpha=0.025)
+        finally:
+            _d2v.pseudorandom_weak_vector = orig_prv
+            self.model.random = orig_random
  
 if __name__ == '__main__':
     # Configuração de caminhos

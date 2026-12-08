@@ -30,7 +30,7 @@ import torch
 from torch_geometric.data import Batch, Data
 
 from utils import compute_distances_1vsAll, compute_similarities_1vsAll
-from inference_strategies import _scale_lag_value
+from inference_strategies import _scale_lag_value, _collect_scaled_steps
 
 
 # ──────────────────────────────────────────────────────────────────────────
@@ -159,8 +159,14 @@ def build_dynamic_graph_with_calculated_threshold(
 # ──────────────────────────────────────────────────────────────────────────
 # Recursive (one-step-at-a-time) inference for the Graph2Vec per-step variants
 # ──────────────────────────────────────────────────────────────────────────
+def recursive_forecast_graph2vec_perstep(*args, **kwargs):
+    """Single-product rollout: ``iter_graph2vec_perstep`` run to completion.
+    Returns np.ndarray (horizon,) of inverse-scaled predictions."""
+    return _collect_scaled_steps(iter_graph2vec_perstep, *args, **kwargs)
+
+
 @torch.no_grad()
-def recursive_forecast_graph2vec_perstep(
+def iter_graph2vec_perstep(
     model, ts_seed, initial_graphs, exog_test_scaled, scaler, horizon, device,
     # ── dynamic Graph2Vec rebuild ──
     graph2vec_model, df_wide, cat_labels, target_id, metric, fixed_threshold,
@@ -303,6 +309,7 @@ def recursive_forecast_graph2vec_perstep(
         target_window.append(y_node_val)
 
         graphs.append(new_graph)
-
-    preds_scaled = np.array(preds_scaled, dtype=np.float32).reshape(-1, 1)
-    return scaler.inverse_transform(preds_scaled).flatten()
+        # Hand control back after each step (one SCALED prediction): a joint
+        # rollout writes every product's prediction into df_wide before the
+        # next step's graph is built.
+        yield y_hat

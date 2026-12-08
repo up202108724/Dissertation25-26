@@ -1,0 +1,1 @@
+﻿2026-11-19T04:07:09  Smoke test ok (960 rows, 46.6 min) - starting full joint run.

@@ -13,7 +13,7 @@ Protocol
 * AdamW + MSE + grad-clip 1.0 + ReduceLROnPlateau, early stopping that restores
   the best-validation weights (``Baselines/window_forecasting.py``).
 * Test: recursive rollout seeded with the last ``LOOKBACK`` validation days;
-  each prediction is fed back into the window for the next step (152 steps).
+  each prediction is fed back into the window for the next step (153 steps).
 * MinMaxScaler on target and exog, fitted on the train split only (as the LSTM).
 
 Exogenous variables (``USE_EXOG = True``)
@@ -29,6 +29,8 @@ Exogenous variables (``USE_EXOG = True``)
   so during the rollout they are recomputed from the history + the model's own
   forecasts (no test values leak).
 
+Data, splits, products, seeds and CSV columns come from ``Baselines/experiment_config.py``.
+
 Run from anywhere:  python Baselines/DLinear/dlinear_recursive_run.py
 """
 
@@ -40,7 +42,6 @@ import time
 import numpy as np
 import pandas as pd
 import torch
-from sklearn.metrics import mean_absolute_error, mean_squared_error
 from sklearn.preprocessing import MinMaxScaler
 
 script_dir = os.path.dirname(os.path.abspath(__file__))
@@ -53,6 +54,7 @@ for p in (script_dir, BASELINES_DIR, REPO_DIR):
 from dlinear import DLinear                                     # noqa: E402
 from window_forecasting import fit_and_forecast, reseed         # noqa: E402
 from model_utils.utils import generate_exogenous_features       # noqa: E402
+import experiment_config as cfg                                 # noqa: E402
 
 
 def _load_plot_results():
@@ -71,14 +73,14 @@ def _load_plot_results():
 # -----------------------------------------------------------------------------
 # Configuration
 # -----------------------------------------------------------------------------
-DATA_PATH = os.path.join(REPO_DIR, 'dataset', 'data_andre.feather')
-DATE_COL = 'date'
-TARGET_COL = 'value'
+DATA_PATH = cfg.DATA_PATH
+DATE_COL = cfg.DATE_COL
+TARGET_COL = cfg.TARGET_COL
 
-# Same splits / products / seeds as the other baselines, so results are comparable.
-train_size = 455
-val_size = 154
-forecast_horizon = 152
+# Splits / products / seeds shared with the GNN runner (experiment_config.py).
+train_size = cfg.TRAIN_SIZE
+val_size = cfg.VAL_SIZE
+forecast_horizon = cfg.FORECAST_HORIZON
 LOOKBACK = 30            # same lookback as the LSTM baseline (>= max lag, so lag_30 is exact)
 KERNEL_SIZE = 7          # moving-average window for the trend (odd, <= LOOKBACK)
 
@@ -88,7 +90,7 @@ PATIENCE = 100
 LEARNING_RATE = 0.001
 USE_SCHEDULER = True
 
-USE_EXOG = True
+USE_EXOG = False
 # Same exogenous set as Baselines/LSTM/lstm_run.py.
 EXOG_COLS = [
     "day_of_week", "day_of_month", "week_of_year", "week_of_month",
@@ -103,23 +105,15 @@ EXOG_COLS = [
     "is_bridge_day",
 ]
 
-seeds = [42, 1000, 26008, 907969, 1268319, 2185791, 56918379, 1369308036]
-target_products = [26008, 907969, 907967, 213626]
+seeds = cfg.SEEDS
 SAVE_PLOTS = True
 
-MODEL_NAME = 'DLinear-Recursive-Exog' if USE_EXOG else 'DLinear-Recursive'
+MODEL_NAME = 'dlinear_recursive_exog' if USE_EXOG else 'dlinear_recursive'
 RESULTS_CSV = os.path.join(
     script_dir, 'dlinear_recursive_exog_results.csv' if USE_EXOG else 'dlinear_recursive_results.csv')
 
 
-def metrics(test, forecast):
-    rmse = np.sqrt(mean_squared_error(test, forecast))
-    mae = mean_absolute_error(test, forecast)
-    bias = np.mean(forecast - test)
-    d_true, d_pred = np.diff(test), np.diff(forecast)
-    pocid = float(((d_true * d_pred) > 0).mean()) if len(d_true) else 0.0
-    score = 0.5 * rmse + 0.25 * mae + 0.25 * abs(bias)
-    return rmse, mae, bias, score, pocid
+metrics = cfg.compute_metrics
 
 
 # -----------------------------------------------------------------------------
@@ -127,17 +121,14 @@ def metrics(test, forecast):
 # -----------------------------------------------------------------------------
 def main():
     print(f"Loading data from {DATA_PATH}...")
-    df = pd.read_feather(DATA_PATH)
-    if DATE_COL in df.index.names:
-        df = df.reset_index(drop=True) if DATE_COL in df.columns else df.reset_index()
-    df[DATE_COL] = pd.to_datetime(df[DATE_COL])
-    df = df.sort_values([DATE_COL, "item_id", "store_id"]).reset_index(drop=True)
+    df = cfg.load_data()
     exog_cols = EXOG_COLS if USE_EXOG else []
     if exog_cols:
         df = generate_exogenous_features(df, date_col=DATE_COL, target_col=TARGET_COL,
                                          exog_cols=exog_cols)
 
-    products = df[df['item_id'].isin(target_products)][['item_id', 'store_id']].drop_duplicates().values[:5]
+    products = cfg.get_products()
+    print(f"Running {len(products)} (item_id, store_id) pairs x {len(seeds)} seeds.")
     plot_results = _load_plot_results() if SAVE_PLOTS else None
 
     results = []
@@ -146,15 +137,8 @@ def main():
     for seed in seeds:
         for item_id, store_id in products:
             print(f"\n--- {MODEL_NAME} | Seed: {seed}, Item: {item_id}, Store: {store_id} ---")
-            df_product = df[(df['item_id'] == item_id) & (df['store_id'] == store_id)].copy()
-            df_product = df_product.sort_values(DATE_COL).reset_index(drop=True)
-
-            test_start_idx = len(df_product) - forecast_horizon
-            val_start_idx = test_start_idx - val_size
-            train_start_idx = val_start_idx - train_size
-            train_slice = slice(train_start_idx, val_start_idx)
-            val_slice = slice(val_start_idx, test_start_idx)
-            test_slice = slice(test_start_idx, None)
+            df_product = cfg.product_frame(df, item_id, store_id)
+            train_slice, val_slice, test_slice, _ = cfg.split_slices(len(df_product))
 
             series = df_product[TARGET_COL].values.astype(float)
             train, val, test = series[train_slice], series[val_slice], series[test_slice]
@@ -198,13 +182,11 @@ def main():
             print(f"epochs {len(t_losses)} (best {best_epoch}) | RMSE {rmse:.4f} | MAE {mae:.4f} "
                   f"| bias {bias:.4f} | POCID {pocid:.3f}")
 
-            results.append({
-                'seed': seed, 'model': MODEL_NAME, 'item_id': item_id, 'store_id': store_id,
-                'rmse': rmse, 'mae': mae, 'bias': bias, 'score': score, 'pocid': pocid,
-                'train_time': total_time, 'inference_time': np.nan, 'best_epoch': best_epoch,
-            })
+            results.append(cfg.gnn_row(
+                item_id, store_id, seed, MODEL_NAME, rmse, mae, bias, score, pocid,
+                train_time=total_time, inference_time=np.nan, best_epoch=best_epoch))
             # Save after every model so an interrupted run keeps its results.
-            pd.DataFrame(results).to_csv(RESULTS_CSV, index=False)
+            cfg.save_results(results, RESULTS_CSV)
 
             if plot_results is not None:
                 plot_dir = os.path.join(script_dir, 'plots_recursive', f'seed_{seed}')
